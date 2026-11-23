@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Reusing private GRASP relays across repositories skips encryption, signing,
+  and publication of an unchanged private Git relay list. On Unix, ngit caches
+  the plaintext of a newly published list before verifying it.
+
 ## [3.2.0] - 2026-11-19
 
 Secure remote signer pairing, add local signer socket support, show CI

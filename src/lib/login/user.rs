@@ -173,6 +173,13 @@ impl PrivateGitRelayList {
     }
 
     pub async fn to_event(&mut self, signer: &Arc<crate::NgitSigner>) -> Result<Event> {
+        Ok(self.sign_with_plaintext(signer).await?.0)
+    }
+
+    async fn sign_with_plaintext(
+        &mut self,
+        signer: &Arc<crate::NgitSigner>,
+    ) -> Result<(Event, String)> {
         self.relays = validate_and_dedupe_private_git_relays(self.relays.clone())?;
         let private_items = self
             .relays
@@ -202,7 +209,7 @@ impl PrivateGitRelayList {
         .await?;
         self.created_at = event.created_at;
         self.source_event = Some(event.clone());
-        Ok(event)
+        Ok((event, plaintext))
     }
 
     pub async fn from_event(event: &Event, signer: &Arc<crate::NgitSigner>) -> Result<Self> {
@@ -215,13 +222,7 @@ impl PrivateGitRelayList {
         event: &Event,
         signer: &Arc<crate::NgitSigner>,
     ) -> Result<Self, PrivateGitRelayListDecodeError> {
-        #[cfg(test)]
-        let cache_dir: Option<PathBuf> = None;
-        #[cfg(not(test))]
-        let cache_dir = get_dirs()
-            .ok()
-            .map(|dirs| dirs.cache_dir().join(PRIVATE_RELAY_LIST_CACHE_DIR));
-        Self::from_event_with_cache_dir(event, signer, cache_dir.as_deref()).await
+        Self::from_event_with_cache_dir(event, signer, private_list_cache_dir().as_deref()).await
     }
 
     async fn from_event_with_cache_dir(
@@ -268,13 +269,7 @@ impl PrivateGitRelayList {
             .context("failed to decrypt private git relay list")
             .map_err(Signer)?;
         let list = Self::from_plaintext(event, &plaintext).map_err(Invalid)?;
-        if let Some(cache_dir) = cache_dir {
-            if let Err(error) = write_cached_private_git_relay_list(cache_dir, event, &plaintext) {
-                if crate::output_mode::is_verbose() {
-                    eprintln!("nostr: failed to cache decrypted private Git relay list: {error:#}");
-                }
-            }
-        }
+        cache_private_list_plaintext(cache_dir, event, &plaintext);
         Ok(list)
     }
 
@@ -300,6 +295,26 @@ impl PrivateGitRelayList {
             created_at: event.created_at,
             source_event: Some(event.clone()),
         })
+    }
+}
+
+fn private_list_cache_dir() -> Option<PathBuf> {
+    #[cfg(test)]
+    let cache_dir: Option<PathBuf> = None;
+    #[cfg(not(test))]
+    let cache_dir = get_dirs()
+        .ok()
+        .map(|dirs| dirs.cache_dir().join(PRIVATE_RELAY_LIST_CACHE_DIR));
+    cache_dir
+}
+
+fn cache_private_list_plaintext(cache_dir: Option<&Path>, event: &Event, plaintext: &str) {
+    if let Some(cache_dir) = cache_dir {
+        if let Err(error) = write_cached_private_git_relay_list(cache_dir, event, plaintext) {
+            if crate::output_mode::is_verbose() {
+                eprintln!("nostr: failed to cache decrypted private Git relay list: {error:#}");
+            }
+        }
     }
 }
 
@@ -729,29 +744,30 @@ pub async fn publish_private_git_relay_list<C: Connect + Sync>(
             read_private_relay_list_replacement_base(client, &write_relays, public_key, signer)
                 .await?
                 .unwrap_or(PrivateGitRelayList::new(vec![])?);
+        let original_len = private_relays.relays.len();
         for relay in repository_relays {
             if !private_relays.relays.contains(relay) {
                 private_relays.relays.push(relay.clone());
             }
         }
 
-        let event = private_relays.to_event(signer).await?;
-        let mut published = false;
-        let mut last_error = None;
-        for relay in &write_relays {
-            match client
-                .send_event_to(None, relay, event.clone())
-                .await
-                .with_context(|| format!("failed to publish private relay list to {relay}"))
-            {
-                Ok(_) => published = true,
-                Err(error) => last_error = Some(error),
+        if private_relays.relays.len() != original_len {
+            publish_changed_private_relay_list(
+                client,
+                &write_relays,
+                &mut private_relays,
+                signer,
+                private_list_cache_dir().as_deref(),
+            )
+            .await?;
+        } else if attempt == 0 {
+            // On a retry a discovery relay already returned a conflicting list.
+            // Recheck convergence below even if the outbox has our entries.
+            #[cfg(not(test))]
+            if let Some(event) = private_relays.source_event.as_ref() {
+                let _ = save_event_in_global_cache(None, event).await;
             }
-        }
-        if !published {
-            return Err(last_error.unwrap_or_else(|| {
-                anyhow::anyhow!("no normal discovery relay is available for the private relay list")
-            }));
+            return Ok(());
         }
 
         let canonical = fetch_private_git_relay_list(client, discovery_relays.clone(), signer)
@@ -771,6 +787,35 @@ pub async fn publish_private_git_relay_list<C: Connect + Sync>(
     bail!(
         "private Git relay list did not converge after {PRIVATE_RELAY_LIST_UPDATE_ATTEMPTS} attempts"
     )
+}
+
+async fn publish_changed_private_relay_list<C: Connect + Sync>(
+    client: &C,
+    write_relays: &[String],
+    list: &mut PrivateGitRelayList,
+    signer: &Arc<crate::NgitSigner>,
+    cache_dir: Option<&Path>,
+) -> Result<()> {
+    let (event, plaintext) = list.sign_with_plaintext(signer).await?;
+    let mut published = false;
+    let mut last_error = None;
+    for relay in write_relays {
+        match client
+            .send_event_to(None, relay, event.clone())
+            .await
+            .with_context(|| format!("failed to publish private relay list to {relay}"))
+        {
+            Ok(_) => published = true,
+            Err(error) => last_error = Some(error),
+        }
+    }
+    if !published {
+        return Err(last_error.unwrap_or_else(|| {
+            anyhow::anyhow!("no normal discovery relay is available for the private relay list")
+        }));
+    }
+    cache_private_list_plaintext(cache_dir, &event, &plaintext);
+    Ok(())
 }
 
 /// Read the current private Git relay list from the relays the replacement
@@ -1421,6 +1466,37 @@ mod private_git_relay_list_tests {
         );
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn published_private_relay_list_is_cached_before_readback() {
+        let (keys, signer) = test_signer();
+        let cache = tempfile::tempdir().unwrap();
+        let mut list =
+            PrivateGitRelayList::new(vec![RelayUrl::parse("wss://private.example").unwrap()])
+                .unwrap();
+        let mut client = <MockConnect as Default>::default();
+        client
+            .expect_send_event_to()
+            .once()
+            .return_once(|_, _, event| Ok(event.id));
+        publish_changed_private_relay_list(
+            &client,
+            &["wss://outbox.example".to_string()],
+            &mut list,
+            &signer,
+            Some(cache.path()),
+        )
+        .await
+        .unwrap();
+
+        let cached = plaintext_private_git_relay_list(
+            vec![list.source_event.clone().unwrap()],
+            &keys.public_key(),
+            cache.path(),
+        );
+        assert_eq!(cached, Some(list));
+    }
+
     #[tokio::test]
     async fn publishing_private_relay_list_adds_acceptance_relays() {
         let (keys, signer) = test_signer();
@@ -1487,8 +1563,18 @@ mod private_git_relay_list_tests {
         let decoded = PrivateGitRelayList::from_event(&event, &signer)
             .await
             .unwrap();
-        assert_eq!(decoded.relays, vec![repository_relay]);
+        assert_eq!(decoded.relays, std::slice::from_ref(&repository_relay));
         assert!(event.tags.is_empty());
+
+        // Another repository using the same relay needs only the outbox read.
+        let mut client = <MockConnect as Default>::default();
+        client
+            .expect_get_events_per_relay()
+            .once()
+            .return_once(move |_, _, _| Ok(vec![Ok(vec![event])]));
+        publish_private_git_relay_list(&client, &[repository_relay], &user_ref, &signer)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
