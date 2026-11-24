@@ -66,9 +66,9 @@ Rules for agents and scripts:
     account --help for socket profiles and fallback/logout behavior.
   - CI. A successful push says nothing about CI. Nostr CI runs workflows
     from `.ngit/act/workflows/` or `.ngit/nix/workflows/`; another
-    provider's directory is not evidence. When CI matters, query the exact
-    commit or PR with `ngit ci status <target> --json` and read `ci.state`
-    and `ci.conclusion`, not `command_status`.
+    provider's directory is not evidence. To wait on a commit or PR, use
+    `ngit ci watch <target> --json`. For a one-time summary use
+    `ngit ci status <target> --json` and read `ci.state` and `ci.conclusion`.
   - Target repository. With several nostr:// remotes, pass global
     --repo <REMOTE|NADDR|NOSTR-URL>; a configured remote name, an naddr and
     a nostr:// URL are all accepted. It works at any position and overrides
