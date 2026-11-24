@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Follow a commit or PR through CI with `ngit ci watch <target>`. After
+  `ci trigger` or `ci rerun`, ngit prints the watch command for that
+  repository and commit. Use `ci status` for a snapshot or keep using
+  `ci status --watch` to follow updates.
+
 ### Fixed
 
 - Reusing private GRASP relays across repositories skips encryption, signing,

@@ -226,11 +226,15 @@ async fn completed_watch_exits_after_grace_without_a_trailing_json_document() ->
     // initial snapshot, without needing another relay event to start the grace.
     let output = tokio::time::timeout(
         Duration::from_secs(30),
-        repo.ngit(["ci", "status", "--watch", "--json", "--full-events"])
+        repo.ngit(["ci", "watch", "HEAD", "--json", "--full-events"])
             .output(),
     )
     .await??;
     assert!(output.status.success());
+    assert!(
+        !output.stdout.is_empty(),
+        "completed watch emits cached events"
+    );
     for line in String::from_utf8(output.stdout)?.lines() {
         let record: Value = serde_json::from_str(line)?;
         assert!(record.get("event").is_some(), "only event records");

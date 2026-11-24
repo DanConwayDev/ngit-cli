@@ -72,8 +72,8 @@ Read, comment, check out:
     ngit pr checkout <ID|nevent> --json
 
   Open and draft PRs are not fetched as branches unless
-  `nostr.auto-pr-branches` is true. A PR's CI is read with
-  `ngit ci status <ID|nevent> --json`: see `ngit ci --help`.
+  `nostr.auto-pr-branches` is true. Follow a PR's CI with
+  `ngit ci watch <ID|nevent> --json`: see `ngit ci --help`.
 
 Merge (maintainers):
     # no-ff merge commit on the PR's target; does not push

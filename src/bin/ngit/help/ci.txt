@@ -1,22 +1,12 @@
-Where Nostr CI comes from:
-  A coordinator (the ngit-ci service) serving the repository runs the
-  workflow files under `.ngit/act/workflows/` (GitHub Actions syntax, in
-  Linux containers) and `.ngit/nix/workflows/` (native).
-  `.github/workflows/` is run only by GitHub Actions on a mirror. The
-  directories are independent: another provider's directory is not evidence
-  about Nostr CI, and a check that must run in both systems needs a file in
-  each. ngit-ci refuses macOS and Windows `runs-on` labels and job-level
-  `uses:` (reusable workflows); composite actions in steps work. To use
-  ngit inside a job, add the step `uses: danconwaydev/setup-ngit@v3`.
+Follow CI after a push, trigger or rerun:
+    ngit ci watch <commit> --json
+    ngit ci watch '#deadbeef' --json
 
-Did CI pass?:
-  A successful push says nothing about CI. Query the exact commit that
-  introduced the change, or the PR (which reports only its latest revision):
+  Omit the target for HEAD. Watch streams JSON Lines and exits 0 even if CI
+  fails. Report the requested workflow's conclusion and, for release prep,
+  whether the ready job succeeded. For a one-time summary:
 
-    # first query refreshes relays; no target means HEAD
-    ngit ci status <COMMIT|'#prefix'|nevent> --json
-    # later cache-only reads
-    ngit ci status <target> --json --offline
+    ngit ci status <target> --json
     # exit non-zero unless green at this trust floor
     ngit ci status <target> --require-ci-trust maintainer-directed --json
 
@@ -53,14 +43,23 @@ Did CI pass?:
 
 Which command:
   ci status           summary for HEAD, a commit or a PR
-  ci status --watch   follow a run. It exits once every observed workflow has
-                      concluded and 10 quiet seconds pass; exit 0 then means
-                      observation ended, not that CI passed. It cannot be
-                      combined with --offline or --require-ci-trust, and a
-                      PR target stays pinned to the revision found at start
+  ci watch            same as ci status --watch. Pins a PR to its current
+                      revision. Stops after all observed runs conclude and
+                      10 quiet seconds pass. See `ci watch --help`.
   ci inspect          steps, logs, artifacts and trust evidence for the same
                       selection, or for one exact event ID from `ci status`
   ci service status   which coordinators serve this repository
+
+Where Nostr CI comes from:
+  A coordinator (the ngit-ci service) serving the repository runs the
+  workflow files under `.ngit/act/workflows/` (GitHub Actions syntax, in
+  Linux containers) and `.ngit/nix/workflows/` (native).
+  `.github/workflows/` is run only by GitHub Actions on a mirror. The
+  directories are independent: another provider's directory is not evidence
+  about Nostr CI, and a check that must run in both systems needs a file in
+  each. ngit-ci refuses macOS and Windows `runs-on` labels and job-level
+  `uses:` (reusable workflows); composite actions in steps work. To use
+  ngit inside a job, add the step `uses: danconwaydev/setup-ngit@v3`.
 
 Trust gates:
   The floors are `maintainer-directed` and `operationally-associated`.
@@ -72,13 +71,13 @@ Acting on CI (confirmed maintainers):
   `ci trigger` runs one workflow once and needs no standing service.
   A reachability warning only describes locally available repository-state
   refs. A PR-only commit may still be fetchable and accepted under the
-  coordinator's policy. Confirm execution with `ngit ci status <commit>`.
+  coordinator's policy.
   `ci rerun` starts a new attempt from a completed native result; it does
   not cancel an attempt that is still running. `ci cancel` requests
   cancellation of one exact run. `ci service request` and `ci service stop`
   manage standing service (`ci request` and `ci stop` are deprecated
   aliases). `ci secrets` sends an encrypted secret update to a coordinator.
   For all of them a zero exit means the request was published, not that the
-  coordinator accepted or finished it: observe the outcome with `ci status`.
+  coordinator accepted or finished it.
 
   Guides: https://ngit.dev/ci and https://ngit.dev/ci/workflows/

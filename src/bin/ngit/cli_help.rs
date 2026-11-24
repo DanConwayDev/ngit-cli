@@ -42,7 +42,12 @@ pub const CONTAINER: &str = include_str!("help/container.txt");
 pub const NSITE: &str = include_str!("help/nsite.txt");
 pub const SKILL: &str = include_str!("help/skill.txt");
 
-pub const CI_STATUS: &str = include_str!("help/ci_status.txt");
+pub const CI_WATCH: &str = include_str!("help/ci_watch.txt");
+pub const CI_STATUS: &str = concat!(
+    include_str!("help/ci_watch.txt"),
+    "\n",
+    include_str!("help/ci_status.txt")
+);
 pub const CI_INSPECT: &str = include_str!("help/ci_inspect.txt");
 pub const CI_SECRETS: &str = include_str!("help/ci_secrets.txt");
 pub const CI_SERVICE_STATUS: &str = include_str!("help/ci_service_status.txt");
@@ -353,6 +358,7 @@ mod tests {
         (&["nsite"], NSITE),
         (&["skill"], SKILL),
         (&["ci", "status"], CI_STATUS),
+        (&["ci", "watch"], CI_WATCH),
         (&["ci", "inspect"], CI_INSPECT),
         (&["ci", "secrets"], CI_SECRETS),
         (&["ci", "service", "status"], CI_SERVICE_STATUS),

@@ -1678,6 +1678,20 @@ pub enum CiCommands {
         #[arg(long)]
         offline: bool,
     },
+    /// Follow CI for HEAD, a commit or a PR until observed workflows finish
+    #[command(after_long_help = crate::cli_help::CI_WATCH)]
+    Watch {
+        /// PR (`#<prefix>`, nevent, or event-id), commit-ish, or nothing for
+        /// HEAD
+        #[arg(value_name = "TARGET")]
+        target: Option<String>,
+        /// Keep watching after completion until interrupted
+        #[arg(long)]
+        follow: bool,
+        /// Emit complete decoded events instead of compact JSON changes
+        #[arg(long, requires = "json")]
+        full_events: bool,
+    },
     /// Deprecated alias for `ci service request`
     #[command(
         long_about = "ask a coordinator to run CI for this repository (kind-9843 Service Request)\n\n\

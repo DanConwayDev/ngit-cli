@@ -325,6 +325,7 @@ pub async fn launch_trigger(
             .to_bech32()
             .unwrap_or_else(|_| coordinator.to_hex()),
     );
+    prepared.print_watch_hint(&resolved.commit);
     Ok(())
 }
 
@@ -335,6 +336,7 @@ pub async fn launch_trigger(
 /// The repository, the signer and the relays every CI control needs.
 struct Prepared {
     git_repo: Repo,
+    watch_repo: String,
     client: Client,
     repo_ref: RepoRef,
     signer: std::sync::Arc<ngit::NgitSigner>,
@@ -350,6 +352,23 @@ impl Prepared {
         let selected_repo =
             get_resolved_repo_coordinate_for_publishing(&git_repo, &mut client).await?;
         let mut lookup = RepositoryLookup::from_resolved(&git_repo, &selected_repo)?;
+        let watch_repo = selected_repo
+            .remote
+            .as_ref()
+            .map(|remote| &remote.name)
+            .filter(|name| {
+                !name.starts_with('-')
+                    && name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"._-/".contains(&b))
+            })
+            .cloned()
+            .unwrap_or_else(|| {
+                naddr(
+                    &selected_repo.coordinate.coordinate,
+                    selected_repo.coordinate.relays.first().cloned(),
+                )
+            });
         let mut repo_coordinates = selected_repo.coordinate;
 
         if !offline {
@@ -378,12 +397,17 @@ impl Prepared {
 
         Ok(Self {
             git_repo,
+            watch_repo,
             client,
             repo_ref,
             signer,
             user_ref,
             user_pubkey,
         })
+    }
+
+    fn print_watch_hint(&self, commit: &str) {
+        println!("ngit --repo {} ci watch {commit}", self.watch_repo);
     }
 
     /// The repository perspective the control is signed for.
@@ -789,9 +813,8 @@ pub async fn launch_rerun(
             serde_json::json!({"command_status": "ok", "entity": "ci", "action": "rerun-requested", "event": crate::output::event_id_to_nevent(event_id, prepared.repo_ref.relays.first()), "source": crate::output::event_id_to_nevent(id, prepared.repo_ref.relays.first()), "job": job, "workflow": workflow, "commit": resolved.commit, "coordinator": coordinator.to_bech32()?, "environments": selection.environment, "requirements": selection.requirements}),
         );
     }
-    println!(
-        "Rerun requested; the coordinator validates retained evidence and admission. Use ci status to observe the new attempt."
-    );
+    println!("Rerun requested; the coordinator validates retained evidence and admission.");
+    prepared.print_watch_hint(&resolved.commit);
     Ok(())
 }
 

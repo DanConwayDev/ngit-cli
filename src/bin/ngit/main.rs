@@ -562,6 +562,27 @@ async fn main() {
                     )
                     .await
                 }
+                CiCommands::Watch {
+                    target,
+                    follow,
+                    full_events,
+                } => {
+                    sub_commands::ci_status::launch(
+                        target.as_deref(),
+                        true,
+                        false,
+                        None,
+                        sub_commands::ci_status::View {
+                            detailed: false,
+                            follow: *follow,
+                            full_events: *full_events,
+                            log_tail: LogTailMode::Auto,
+                        },
+                        cli.json,
+                        signer_params,
+                    )
+                    .await
+                }
                 CiCommands::Service { command } => match command {
                     cli::CiServiceCommands::Status { offline } => {
                         sub_commands::ci_service::launch(*offline, signer_params).await
