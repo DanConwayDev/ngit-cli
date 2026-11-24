@@ -66,8 +66,8 @@ use crate::{
     },
     output_mode::{ProgressPolicy, TransientLine, progress_policy, write_progress_line},
     relay_auth::{
-        AuthSigningCapture, AuthSigningTimeout, DemandAuthTransport, PolicyAuthenticator,
-        RelayAuthMode, RelayAuthPolicy,
+        AuthRejections, AuthSigningCapture, AuthSigningTimeout, DemandAuthTransport,
+        PolicyAuthenticator, RelayAuthMode, RelayAuthPolicy,
     },
     repo_ref::{
         RepoRef, announcement_author_declines_maintainership,
@@ -158,6 +158,7 @@ fn apply_onion_proxy(builder: ClientBuilder) -> ClientBuilder {
 fn build_nostr_client(
     auth_policy: Arc<RelayAuthPolicy>,
     proactive_auth: bool,
+    auth_rejections: AuthRejections,
     observer: crate::ci::watch::Observer,
 ) -> nostr_sdk::client::Client {
     crate::tls::install_default_crypto_provider();
@@ -166,7 +167,9 @@ fn build_nostr_client(
             .admit_policy(observer)
             .relay_limits(RelayLimits::disable())
             .verify_subscriptions(true)
-            .websocket_transport(DemandAuthTransport::new(proactive_auth))
+            .websocket_transport(
+                DemandAuthTransport::new(proactive_auth).report_rejections(auth_rejections),
+            )
             .authenticator(PolicyAuthenticator::new(auth_policy)),
     )
     .build()
@@ -692,6 +695,7 @@ fn finish_bar(bar: &ProgressBar, message: String, reveal_state: &Option<Arc<BarR
 
 #[allow(clippy::struct_field_names)]
 pub struct Client {
+    auth_rejections: AuthRejections,
     ci_observer: crate::ci::watch::Observer,
     relay_timeouts: crate::relay_timeouts::RelayTimeouts,
     client: nostr_sdk::client::Client,
@@ -706,6 +710,19 @@ pub struct Client {
 }
 
 impl Client {
+    async fn get_events_of(
+        &self,
+        relay: &Relay,
+        filters: Vec<Filter>,
+        pb: &Option<ProgressBar>,
+    ) -> Result<Vec<Event>> {
+        tokio::select! {
+            biased;
+            () = self.auth_rejections.rejected_disconnect(relay.url()) => bail!("authentication failed"),
+            result = fetch_relay_events(relay, filters, pb, self.relay_timeouts) => result,
+        }
+    }
+
     /// Marks a relay as skipped for the current session with a given reason.
     /// This method encapsulates the write lock for the relays_not_to_retry map.
     fn skip_relay_for_session(&self, relay_url: RelayUrl, reason: String) {
@@ -796,10 +813,17 @@ impl Connect for Client {
             auth_policy.set_signer(Arc::new(NgitSigner::Keys(keys)));
         }
         let ci_observer = crate::ci::watch::Observer::default();
+        let auth_rejections = AuthRejections::default();
         Client {
+            auth_rejections: auth_rejections.clone(),
             ci_observer: ci_observer.clone(),
             relay_timeouts: opts.relay_timeouts,
-            client: build_nostr_client(Arc::clone(&auth_policy), opts.proactive_auth, ci_observer),
+            client: build_nostr_client(
+                Arc::clone(&auth_policy),
+                opts.proactive_auth,
+                auth_rejections,
+                ci_observer,
+            ),
             proactive_auth: opts.proactive_auth,
             relay_default_set: opts.relay_default_set,
             announcement_indexer_relays: opts.announcement_indexer_relays,
@@ -815,9 +839,11 @@ impl Connect for Client {
         self.auth_policy.set_signer(signer);
         // Preserve existing behavior: attaching a signer drops any anonymous
         // connections. Relay classifications survive through the shared policy.
+        self.auth_rejections = AuthRejections::default();
         self.client = build_nostr_client(
             Arc::clone(&self.auth_policy),
             self.proactive_auth,
+            self.auth_rejections.clone(),
             self.ci_observer.clone(),
         );
     }
@@ -1051,7 +1077,7 @@ impl Connect for Client {
                         return Err(error);
                     }
                     #[allow(clippy::large_futures)]
-                    match get_events_of(relay, filters, &pb, self.relay_timeouts).await {
+                    match self.get_events_of(relay, filters, &pb).await {
                         Err(error) => {
                             // Check error for timeout/connection issues and add to skip list
                             if error.to_string().contains("connection timeout") {
@@ -1557,13 +1583,9 @@ impl Connect for Client {
                                         .context("label deletion relay disappeared")?;
                                     let mut count = 0;
                                     for filter in filters {
-                                        let deletions = get_events_of(
-                                            &relay,
-                                            vec![filter.clone()],
-                                            &None,
-                                            self.relay_timeouts,
-                                        )
-                                        .await?;
+                                        let deletions = self
+                                            .get_events_of(&relay, vec![filter.clone()], &None)
+                                            .await?;
                                         cache_label_deletions(path, labels, &deletions).await?;
                                         count += deletions.len() as u32;
                                     }
@@ -1721,7 +1743,7 @@ impl Connect for Client {
                 .await?
                 .ok_or_else(|| anyhow!("relay not found: {relay_url}"))?;
             let events: Vec<nostr::prelude::Event> =
-                get_events_of(&relay, filters.clone(), pb, self.relay_timeouts).await?;
+                self.get_events_of(&relay, filters.clone(), pb).await?;
             // Preserve the completed selected-repository query even if a later
             // discovery round or cache write fails. get_events_of requires EOSE.
             if let Some(search) = &request.announcement_search {
@@ -2413,7 +2435,7 @@ async fn cache_label_deletions(path: &Path, labels: &[Event], deletions: &[Event
     Ok(())
 }
 
-async fn get_events_of(
+async fn fetch_relay_events(
     relay: &nostr_sdk::relay::Relay,
     filters: Vec<nostr::prelude::Filter>,
     pb: &Option<ProgressBar>,
@@ -8816,6 +8838,104 @@ mod fetch_completion_tests {
     use tokio_tungstenite::tungstenite::Message;
 
     use super::*;
+
+    #[tokio::test]
+    async fn proactive_rejection_before_fetch_observes_readiness() -> Result<()> {
+        tokio::time::timeout(Duration::from_secs(8), async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let url = RelayUrl::parse(&format!("ws://{}", listener.local_addr()?))?;
+            let keys = Keys::generate();
+            let outsider = keys.public_key();
+            let budgets = crate::relay_timeouts::RelayTimeouts {
+                connect: 1,
+                overall: 3,
+            };
+            let mut client = Client::new(Params {
+                keys: Some(keys),
+                proactive_auth: true,
+                relay_timeouts: budgets,
+                ..Params::default()
+            });
+            client.nip42_register_private_repo_relays(vec![url.clone()]);
+            reject_before_readiness(&client, &url, &listener, outsider).await?;
+
+            // Keep the same address open but stop serving WebSocket upgrades.
+            // Retry with a fresh connection, then with a fresh signer/client.
+            client.client.remove_relay(&url).force().await?;
+            client.relay_timeouts.overall = 1;
+            for replace_signer in [false, true] {
+                if replace_signer {
+                    client
+                        .set_signer(Arc::new(NgitSigner::Keys(Keys::generate())))
+                        .await;
+                }
+                client.client.add_relay(&url).await?;
+                let relay = client.client.relay(&url).await?.unwrap();
+                let error = client
+                    .get_events_of(&relay, vec![Filter::new()], &None)
+                    .await
+                    .unwrap_err();
+                assert!(
+                    error.to_string().contains("connection timeout"),
+                    "{error:#}"
+                );
+            }
+            client.disconnect().await?;
+            anyhow::Ok(())
+        })
+        .await?
+    }
+
+    async fn reject_before_readiness(
+        client: &Client,
+        url: &RelayUrl,
+        listener: &tokio::net::TcpListener,
+        outsider: PublicKey,
+    ) -> Result<()> {
+        client.client.add_relay(url).await?;
+        let relay = client.client.relay(url).await?.unwrap();
+        let mut witness = relay.notifications();
+        relay.connect();
+
+        // Leave the websocket handshake pending while the fetch starts.
+        let (socket, _) = listener.accept().await?;
+        let fetch = client.get_events_of(&relay, vec![Filter::new()], &None);
+        tokio::pin!(fetch);
+        assert!(futures::poll!(&mut fetch).is_pending());
+        let mut ws = tokio_tungstenite::accept_async(socket).await?;
+        ws.send(Message::text(r#"["AUTH","private"]"#)).await?;
+        let auth = loop {
+            let frame = ws.next().await.context("missing AUTH")??;
+            if frame.is_text() {
+                let msg: Value = serde_json::from_str(frame.to_text()?)?;
+                if msg[0] == "AUTH" {
+                    break serde_json::from_value::<Event>(msg[1].clone())?;
+                }
+            }
+        };
+        assert_eq!(auth.pubkey, outsider);
+        ws.send(Message::text(
+            serde_json::json!(["OK", auth.id, false, "restricted: outsiders"]).to_string(),
+        ))
+        .await?;
+        // Wait for SDK processing before closing, then resume the fetch
+        // only after the same connection has lost its ready status.
+        while witness.next().await.context("missing AUTH outcome")?
+            != RelayNotification::AuthenticationFailed
+        {}
+        ws.close(None).await?;
+        while witness.next().await.context("missing disconnect")?
+            != (RelayNotification::RelayStatus {
+                status: RelayStatus::Disconnected,
+            })
+        {}
+        let error = fetch.await.unwrap_err();
+        assert!(
+            error.to_string().contains("authentication failed"),
+            "{error:#}"
+        );
+        Ok(())
+    }
 
     #[tokio::test]
     async fn fetch_requires_eose_instead_of_accepting_partial_history() {

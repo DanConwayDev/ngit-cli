@@ -16,6 +16,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Private relay fetches report an authentication failure when the relay rejects
+  AUTH and disconnects before ngit observes that the connection was ready.
+
 - Reusing private GRASP relays across repositories skips encryption, signing,
   and publication of an unchanged private Git relay list. On Unix, ngit caches
   the plaintext of a newly published list before verifying it.
