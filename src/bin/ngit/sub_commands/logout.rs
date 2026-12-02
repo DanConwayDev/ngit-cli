@@ -1,12 +1,15 @@
+use std::collections::BTreeSet;
+
 use anyhow::{Context, Result, bail};
 use ngit::{
     git::{get_git_config_item, get_git_config_item_system, remove_git_config_item},
     login::{
         SignerInfo, credential_store,
-        existing::{resolve_selection, resolve_selector_npub},
+        existing::{resolve_selection, resolve_selector_npub, socket_account_references},
         user,
     },
 };
+use nostr::prelude::{PublicKey, ToBech32};
 
 use crate::{cli::SignerParams, git::Repo};
 
@@ -125,7 +128,6 @@ pub async fn launch(args: &SubCommandArgs, signer: SignerParams<'_>) -> Result<(
         }
     }
     if target.is_none() && selected_scopes.is_empty() {
-        reject_socket_only_logout(repo.as_ref()).await?;
         if args.forget {
             bail!(
                 "no active login to forget; select the retained account with `ngit account logout ACCOUNT --forget` or --profile NAME"
@@ -135,21 +137,69 @@ pub async fn launch(args: &SubCommandArgs, signer: SignerParams<'_>) -> Result<(
         report_remaining(repo.as_ref())?;
         return list_saved_profiles().await;
     }
+    let socket_accounts = if args.keep_credentials {
+        Vec::new()
+    } else {
+        socket_candidates(repo.as_ref(), selector, &selected_scopes)?
+    };
     apply_logout(args, &selected_scopes, &entries)?;
+    disconnect_socket_accounts(repo.as_ref(), socket_accounts).await?;
     report_remaining(repo.as_ref())?;
     list_saved_profiles().await
 }
 
-async fn reject_socket_only_logout(repo: Option<&Repo>) -> Result<()> {
-    let socket = ngit::signer_socket::status(&repo).await?;
-    if socket.active
-        || socket.error.is_some()
-            && matches!(
-                ngit::login::existing::socket_selection(&repo),
-                Ok(ngit::login::existing::SocketSelection::Fallback)
-            )
-    {
-        bail!(ngit::signer_socket::LOGOUT_MESSAGE);
+/// Socket accounts a selection or profile being removed may sign as.
+fn socket_candidates(
+    repo: Option<&Repo>,
+    selector: Option<&str>,
+    scopes: &[Option<&Repo>],
+) -> Result<Vec<PublicKey>> {
+    let mut selectors = Vec::new();
+    for scope in scopes {
+        if let Some(selected) = get_git_config_item(scope, "nostr.signer")? {
+            selectors.push((*scope, selected));
+        }
+    }
+    if let Some(selector) = selector {
+        selectors.push((repo, selector.to_string()));
+    }
+    let mut accounts = Vec::new();
+    for (scope, selector) in selectors {
+        // Display names and broken selections never named a socket account.
+        let Ok(target) = resolve_selector_npub(&scope, &selector) else {
+            continue;
+        };
+        if selector.starts_with("npub1")
+            || target.credential.as_deref() == Some(credential_store::SOCKET_BINDING)
+        {
+            accounts.push(PublicKey::parse(&target.npub)?);
+        }
+    }
+    Ok(accounts)
+}
+
+/// Log ngit out of socket accounts that nothing saved here selects any more.
+/// Selections in other repositories aren't searched; they log in again.
+async fn disconnect_socket_accounts(repo: Option<&Repo>, accounts: Vec<PublicKey>) -> Result<()> {
+    if accounts.is_empty() {
+        return Ok(());
+    }
+    let Some(path) = ngit::signer_socket::socket_path(&repo)? else {
+        return Ok(());
+    };
+    let remaining = socket_account_references(&repo)?;
+    let mut done = BTreeSet::new();
+    for account in accounts {
+        if remaining.contains(&account) || !done.insert(account) {
+            continue;
+        }
+        let npub = account.to_bech32()?;
+        match ngit::signer_socket::disconnect(path.clone(), account).await {
+            Ok(()) => eprintln!("logged ngit out of {npub} in the local signer"),
+            Err(error) => eprintln!(
+                "warning: could not log ngit out of {npub} in the local signer; revoke it in your signer application: {error:#}"
+            ),
+        }
     }
     Ok(())
 }
@@ -342,9 +392,7 @@ fn report_remaining(repo: Option<&Repo>) -> Result<()> {
     {
         eprintln!("a system-wide account remains selected; its availability is listed below");
     } else {
-        eprintln!(
-            "no ngit login is selected; checking whether the local socket signer is available as a fallback"
-        );
+        eprintln!("no ngit login is selected");
     }
     Ok(())
 }

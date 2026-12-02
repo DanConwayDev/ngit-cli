@@ -37,43 +37,47 @@ Choosing who signs:
   export or pass an nsec merely to switch between stored accounts.
 
 Local signer socket (NIP-5F):
-  An npub selects an identity; a profile selects its saved signing backend.
-  --signer <npub> first asks the local socket for that exact account, even
-  when another account is active in the signer app. The same rule applies
-  to nostr.signer=<npub>. Use saved credentials only when the socket is
-  disabled/absent or reports that it does not hold the account. A locked
-  signer or other socket error fails without switching backend.
+  A signer app on a local socket (nostrd, Amber Desktop) can sign without
+  ngit holding a key. It has no default account: log ngit in, and the
+  signer asks you to pick an account. ngit saves that npub as the login and
+  names it in every request; the signer remembers ngit by a client secret
+  ngit keeps in a user-only file.
 
-  Named profiles retain their connections, even when the socket holds the
-  same npub. Explicit nsec/bunker credentials also bypass socket discovery.
-  With no login selected, use the socket's active account as a fallback.
-  Saved but inactive profiles do not prevent that fallback.
-
-    ngit --signer <npub> issue create --subject "Bug" --body "Details"
-    git -c nostr.signer=<npub> push origin pr/topic
-    # pin the socket's current account and backend in a named profile
-    ngit account login --socket --profile desktop
-    # pin a particular socket account without changing the current login
-    ngit account login <npub> --socket --profile desktop --no-activate
-    ngit account login --local desktop
+    # log in; the npub you pick becomes the default login
+    ngit account login --socket
+    # require a particular account (you must pick it), for this repository
+    ngit account login --socket <npub> --local
+    # save a profile bound to the socket, without selecting it
+    ngit account login --socket <npub> --profile desktop --no-activate
     ngit --signer desktop issue create --subject "Bug" --body "Details"
     ngit account whoami --offline --json
 
-  Socket profiles store an npub and public backend binding, never a secret.
-  They require auto or file storage. An unavailable socket profile fails;
-  it never uses stored keys instead. Each command pins the requested npub,
-  so changes to the signer app's active account cannot change its identity.
-  socket is not reserved; it is a normal profile name.
+  An npub selects an identity; a profile selects its saved signing backend.
+  --signer <npub> and nostr.signer=<npub> use the socket when ngit is
+  logged in to that account there, else saved credentials. With neither,
+  --signer <npub> asks the signer to log in. A locked signer or other
+  socket error fails without switching backend.
 
-  Default socket: ~/.local/share/nostr/signer.sock. nostr.signer-socket can
-  override the path or disable it with false. whoami reports availability
-  and the effective socket account (JSON: socket), with bounded probes.
-  Unavailable socket profiles retain their name, npub, backend and error
-  in JSON unavailable_profiles and in human-readable warnings.
-  Logout removes saved profile bindings but cannot revoke the signer app.
-  It can reveal the automatic socket fallback. Socket-only logout errors
-  with guidance to manage the external account or disable socket signing.
-  export-keys cannot export socket-held secrets. To disable socket signing:
+  Named profiles retain their connections, even when the socket holds the
+  same npub. Explicit nsec/bunker credentials also bypass the socket.
+  Socket profiles store an npub and a public backend binding, never a
+  secret, and require auto or file storage. An unavailable socket profile
+  fails; it never uses stored keys instead. socket is a normal profile name.
+
+  Signers may end a login (it expired, or you revoked it). ngit then fails
+  with a message to log in again and keeps your saved selection; whoami
+  checks every saved socket login without asking the signer anything.
+
+  Logout removes the selection or profile and logs ngit out of that account
+  in the signer, unless another saved selection here still uses it (other
+  repositories are not searched) or --keep-credentials is given.
+
+  Socket: nostr.signer-socket, else $NOSTR_SIGNER_SOCKET, else
+  ~/.local/share/nostr/signer.sock. whoami reports its availability and the
+  selected socket account (JSON: socket), with bounded probes. Unavailable
+  socket profiles retain their name, npub, backend and error in JSON
+  unavailable_profiles and in human-readable warnings. export-keys cannot
+  export socket-held secrets. To disable socket signing:
     git config --global nostr.signer-socket false
     # repository settings take precedence over global settings
     git config nostr.signer-socket false

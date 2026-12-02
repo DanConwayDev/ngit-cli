@@ -14,6 +14,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   repository and commit. Use `ci status` for a snapshot or keep using
   `ci status --watch` to follow updates.
 
+### Changed
+
+- Speak the revised NIP-5F local signer protocol, where signers have no
+  default account. Log in with `ngit account login --socket [npub]`: the
+  signer asks you to pick an account and ngit saves it as the login. Without
+  a login, ngit no longer signs as the signer's active account. ngit keeps
+  the client secret a signer gives it in a user-only file, checks saved
+  socket logins without prompting, and logs out of an account in the signer
+  when its last selection here is removed. `--signer <npub>` asks the signer
+  to log in when neither it nor stored credentials have the account. ngit
+  also finds the socket at `$NOSTR_SIGNER_SOCKET`. Signers on the earlier
+  draft need updating, and existing socket logins need logging in again.
+
 ### Fixed
 
 - Reusing private GRASP relays across repositories skips encryption, signing,

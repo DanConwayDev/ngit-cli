@@ -4,12 +4,18 @@ use std::path::PathBuf;
 use anyhow::{Result, bail};
 use nostr::prelude::{Event, PublicKey, UnsignedEvent};
 
+const UNSUPPORTED: &str = "local socket signing is not supported on this platform";
+
 #[derive(Debug)]
 pub enum SocketSigner {}
 
 impl SocketSigner {
-    pub async fn connect(_path: PathBuf, _account: Option<PublicKey>) -> Result<Self> {
-        bail!("local socket signing is not supported on this platform")
+    pub async fn connect(_path: PathBuf, _account: PublicKey) -> Result<Self> {
+        bail!(UNSUPPORTED)
+    }
+
+    pub async fn login(_path: PathBuf, _expected: Option<PublicKey>) -> Result<Self> {
+        bail!(UNSUPPORTED)
     }
 
     pub fn public_key(&self) -> PublicKey {
@@ -29,13 +35,33 @@ impl SocketSigner {
     }
 }
 
+pub async fn ping(_path: PathBuf, _account: Option<PublicKey>) -> Result<()> {
+    bail!(UNSUPPORTED)
+}
+
+pub async fn disconnect(_path: PathBuf, _account: PublicKey) -> Result<()> {
+    bail!(UNSUPPORTED)
+}
+
 #[cfg(test)]
 mod tests {
+    use nostr::prelude::Keys;
+
     use super::*;
 
     #[tokio::test]
     async fn connection_fails_without_opening_a_transport() {
-        let result = SocketSigner::connect(PathBuf::from("unused.sock"), None).await;
-        assert!(result.unwrap_err().to_string().contains("not supported"));
+        let account = Keys::generate().public_key();
+        let path = PathBuf::from("unused.sock");
+        for result in [
+            SocketSigner::connect(path.clone(), account)
+                .await
+                .map(|_| ()),
+            SocketSigner::login(path.clone(), None).await.map(|_| ()),
+            ping(path.clone(), Some(account)).await,
+            disconnect(path, account).await,
+        ] {
+            assert!(result.unwrap_err().to_string().contains("not supported"));
+        }
     }
 }

@@ -43,10 +43,13 @@ pub struct SubCommandArgs {
     )]
     account: Option<String>,
 
-    /// Save a profile bound to the local signer socket. ACCOUNT must be an
-    /// npub; omit it to pin the socket's current account. Never use stored
-    /// keys.
-    #[arg(long, requires = "alias", conflicts_with_all = ["nsec", "nsec_file", "nbunksec", "nbunksec_file", "bunker_uri", "bunker_app_key", "bunker_url", "nostrconnect", "signer"])]
+    /// Log in through the local signer socket, which asks you to pick an
+    /// account; with ACCOUNT (an npub), you must pick that one
+    ///
+    /// With --profile, the profile is bound to the socket and never uses
+    /// stored keys. Without it, the npub becomes the login, preferring the
+    /// socket.
+    #[arg(long, conflicts_with_all = ["nsec", "nsec_file", "nbunksec", "nbunksec_file", "bunker_uri", "bunker_app_key", "bunker_url", "nostrconnect", "signer"])]
     socket: bool,
 
     /// Set a repository-specific login that overrides the default account
@@ -134,7 +137,7 @@ pub async fn launch(command_args: &SubCommandArgs, signer: SignerParams<'_>) -> 
             })
             .transpose()?;
         let path = ngit::signer_socket::socket_path(&repo.as_ref())?.context("local signer socket is disabled or unavailable; check nostr.signer-socket and start your signer application")?;
-        Some(ngit::login::existing::socket_signer_info(path, account).await?)
+        Some(ngit::login::existing::socket_login(path, account).await?)
     } else {
         None
     };
@@ -247,9 +250,9 @@ pub async fn launch(command_args: &SubCommandArgs, signer: SignerParams<'_>) -> 
         }
     }
 
-    if ngit::signer_socket::socket_path(&git_repo.as_ref())?.is_some() {
+    if !command_args.socket && ngit::signer_socket::socket_path(&git_repo.as_ref())?.is_some() {
         eprintln!(
-            "Local signer socket detected. Profiles keep their backend; --signer <npub> prefers the socket for that account. Run `ngit account whoami --offline` to check its availability and effective account."
+            "Local signer socket detected. Log in through it with `ngit account login --socket`; --signer <npub> prefers the socket for accounts ngit is logged in to there."
         );
     }
     // If not offline, disconnect the client

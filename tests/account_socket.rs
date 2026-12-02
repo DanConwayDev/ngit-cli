@@ -1,11 +1,12 @@
-//! Socket fallback must not replace a selected account or its signing backend.
+//! Socket logins must not replace a selected account or its signing backend.
 #![cfg(unix)]
 
 use std::{
+    collections::HashSet,
     path::Path,
     process::Output,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
@@ -28,8 +29,16 @@ struct Socket {
 struct SocketState {
     keys: Keys,
     other: Keys,
+    /// The user picks `other` instead of `keys` when asked to log in.
+    pick_other: AtomicBool,
+    /// The secret of the one client (ngit) the signer knows, and the accounts
+    /// it is logged in to.
+    secret: Mutex<Option<String>>,
+    logins: Mutex<HashSet<String>>,
     locked: AtomicBool,
     signed: AtomicUsize,
+    logins_asked: AtomicUsize,
+    disconnects: AtomicUsize,
     connections: AtomicUsize,
     lock_after: AtomicUsize,
     stalled: AtomicBool,
@@ -41,14 +50,96 @@ impl Drop for Socket {
     }
 }
 
+impl SocketState {
+    fn logged_in(&self, npub: &PublicKey) -> bool {
+        self.logins.lock().unwrap().contains(&npub.to_hex())
+    }
+
+    /// Answer one request from a client that presented `client_secret`.
+    fn answer(&self, client_secret: &mut Option<String>, method: &str, params: &[Value]) -> Value {
+        let error = |code: i64, message: &str| json!({"error": {"code": code, "message": message}});
+        let recognized = client_secret.is_some() && *client_secret == *self.secret.lock().unwrap();
+        let account = params.last().and_then(Value::as_str);
+        if method != "get_public_key" && account.is_some_and(|account| account.len() != 64) {
+            return error(3, "invalid params");
+        }
+        let logged_in = |account: &str| recognized && self.logins.lock().unwrap().contains(account);
+        match method {
+            "ping" => match account {
+                None => json!({"result": "pong"}),
+                Some(account) if logged_in(account) => json!({"result": "pong"}),
+                Some(_) => error(4, "not logged in"),
+            },
+            "get_public_key" => {
+                self.logins_asked.fetch_add(1, Ordering::SeqCst);
+                let keys = if self.pick_other.load(Ordering::SeqCst) {
+                    &self.other
+                } else {
+                    &self.keys
+                };
+                let pubkey = keys.public_key().to_hex();
+                let mut response = json!({"result": pubkey});
+                if !recognized {
+                    let secret = Keys::generate().public_key().to_hex();
+                    *self.secret.lock().unwrap() = Some(secret.clone());
+                    self.logins.lock().unwrap().clear();
+                    *client_secret = Some(secret.clone());
+                    response["secret"] = json!(secret);
+                }
+                self.logins.lock().unwrap().insert(pubkey);
+                response
+            }
+            "disconnect" => {
+                self.disconnects.fetch_add(1, Ordering::SeqCst);
+                if recognized {
+                    self.logins
+                        .lock()
+                        .unwrap()
+                        .remove(account.unwrap_or_default());
+                }
+                json!({"result": true})
+            }
+            "sign_event" => {
+                let account = account.unwrap_or_default();
+                if !logged_in(account) {
+                    return error(4, "not logged in");
+                }
+                let mut fields = params[0]
+                    .as_object()
+                    .expect("template must be an object")
+                    .keys()
+                    .cloned()
+                    .collect::<Vec<_>>();
+                fields.sort();
+                assert_eq!(fields, ["content", "created_at", "kind", "tags"]);
+                let keys = [&self.keys, &self.other]
+                    .into_iter()
+                    .find(|keys| keys.public_key().to_hex() == account)
+                    .unwrap();
+                let mut unsigned = params[0].clone();
+                unsigned["pubkey"] = json!(account);
+                let unsigned = UnsignedEvent::from_json(unsigned.to_string()).unwrap();
+                self.signed.fetch_add(1, Ordering::SeqCst);
+                json!({"result": keys.sign_event(unsigned).unwrap()})
+            }
+            _ => panic!("unexpected socket method: {method}"),
+        }
+    }
+}
+
 impl Socket {
     async fn start(path: &Path) -> Result<Self> {
         let listener = UnixListener::bind(path)?;
         let state = Arc::new(SocketState {
             keys: Keys::generate(),
             other: Keys::generate(),
+            pick_other: AtomicBool::new(false),
+            secret: Mutex::new(None),
+            logins: Mutex::new(HashSet::new()),
             locked: AtomicBool::new(false),
             signed: AtomicUsize::new(0),
+            logins_asked: AtomicUsize::new(0),
+            disconnects: AtomicUsize::new(0),
             connections: AtomicUsize::new(0),
             lock_after: AtomicUsize::new(usize::MAX),
             stalled: AtomicBool::new(false),
@@ -66,40 +157,32 @@ impl Socket {
                     }
                     let (read, mut write) = stream.into_split();
                     write
-                        .write_all(b"{\"supported_methods\":[]}\n")
+                        .write_all(b"{\"name\":\"test\",\"supported_methods\":[\"get_public_key\",\"sign_event\",\"nip44_encrypt\",\"nip44_decrypt\",\"ping\",\"disconnect\"]}\n")
                         .await
                         .unwrap();
+                    let mut client_secret = None;
+                    let (mut hellos, mut requests) = (0, 0);
                     let mut lines = BufReader::new(read).lines();
                     while let Some(line) = lines.next_line().await.unwrap() {
                         let message: Value = serde_json::from_str(&line).unwrap();
                         let Some(method) = message["method"].as_str() else {
+                            // The hello: at most once, before the first request.
+                            hellos += 1;
+                            assert!(hellos == 1 && requests == 0, "misplaced hello");
+                            assert_eq!(message["client"], "ngit");
+                            client_secret = message["secret"].as_str().map(str::to_string);
                             continue;
                         };
-                        let params = &message["params"];
-                        let requested = if method == "get_public_key" { params[0].as_str() } else { params[1].as_str() };
-                        let chosen = match requested {
-                            None => Some(&state.keys),
-                            Some(npub) if npub == state.keys.public_key().to_hex() => Some(&state.keys),
-                            Some(npub) if npub == state.other.public_key().to_hex() => Some(&state.other),
-                            _ => None,
-                        };
-                        let response = if state.locked.load(Ordering::SeqCst) || connection > state.lock_after.load(Ordering::SeqCst) {
-                            json!({"id": message["id"], "error": {"code": 10, "message": "locked"}})
-                        } else if let Some(keys) = chosen {
-                            let result = match method {
-                                "get_public_key" => json!(keys.public_key().to_hex()),
-                                "sign_event" => {
-                                    assert_eq!(params[1], keys.public_key().to_hex());
-                                    let unsigned = UnsignedEvent::from_json(params[0].to_string()).unwrap();
-                                    state.signed.fetch_add(1, Ordering::SeqCst);
-                                    serde_json::to_value(keys.sign_event(unsigned).unwrap()).unwrap()
-                                }
-                                _ => panic!("unexpected socket method: {method}"),
-                            };
-                            json!({"id": message["id"], "result": result})
+                        requests += 1;
+                        let params = message["params"].as_array().cloned().unwrap_or_default();
+                        let mut response = if state.locked.load(Ordering::SeqCst)
+                            || connection > state.lock_after.load(Ordering::SeqCst)
+                        {
+                            json!({"error": {"code": 10, "message": "locked"}})
                         } else {
-                            json!({"id": message["id"], "error": {"code": 4, "message": "account not found"}})
+                            state.answer(&mut client_secret, method, &params)
                         };
+                        response["id"] = message["id"].clone();
                         if write
                             .write_all(format!("{response}\n").as_bytes())
                             .await
@@ -267,50 +350,89 @@ async fn signed_issue(
 }
 
 #[tokio::test]
-async fn login_over_socket_and_logout_restore_fallback() -> Result<()> {
+async fn socket_login_is_saved_and_logout_disconnects_it() -> Result<()> {
     let (harness, repo, socket) = fixture().await?;
-    assert_eq!(
-        signed_issue(&harness, &repo, "socket-first", None).await?,
-        socket.state.keys.public_key()
-    );
-    let keys = Keys::generate();
-    login(&repo, &keys, "work").await?;
-    let count = socket.state.signed.load(Ordering::SeqCst);
-    assert_eq!(
-        signed_issue(&harness, &repo, "profile-selected", None).await?,
-        keys.public_key()
-    );
-    assert_eq!(socket.state.signed.load(Ordering::SeqCst), count);
-    assert_eq!(inventory(&repo).await?["socket"]["active"], false);
-    // Retain a local-key profile for the fallback identity as well.
-    login(&repo, &socket.state.keys, "socket-account").await?;
-    let output = run(
+    let npub = socket.state.keys.public_key().to_bech32()?;
+    // The signer has no default account: without a login, nothing signs.
+    assert!(!issue(&repo, "no-login", None).await?.status.success());
+    assert_eq!(socket.state.logins_asked.load(Ordering::SeqCst), 0);
+    let state = inventory(&repo).await?;
+    assert_eq!(state["socket"]["state"], "available");
+    assert_eq!(state["socket"]["active"], false);
+    assert_eq!(socket.state.logins_asked.load(Ordering::SeqCst), 0);
+
+    // Logging in asks the signer once and saves the account the user picked.
+    run_ok(
         &repo,
-        &["account", "logout", "--keep-credentials", "--json"],
+        &["account", "login", "--socket", "--local", "--offline"],
     )
     .await?;
-    success(&output);
-    let state: Value = serde_json::from_slice(&output.stdout)?;
-    assert_eq!(state["socket"]["active"], true);
+    assert_eq!(socket.state.logins_asked.load(Ordering::SeqCst), 1);
     assert_eq!(
-        state["socket"]["npub"],
-        socket.state.keys.public_key().to_bech32()?
+        repo.config("nostr.signer").await?.as_deref(),
+        Some(npub.as_str())
     );
-    let account = &state["accounts"][0];
-    assert_eq!(account["npub"], socket.state.keys.public_key().to_bech32()?);
-    assert_eq!(account["active"], true);
-    let signers = account["signers"].as_array().expect("missing signers");
-    for kind in ["socket", "local-key"] {
-        let signer = signers
-            .iter()
-            .find(|signer| signer["type"] == kind)
-            .expect("missing retained signing backend");
-        assert_eq!(signer["active"], kind == "socket");
-    }
-    assert_eq!(repo.config("nostr.signer").await?, None);
+    // The client secret is kept apart from Git config.
+    let secret = socket.state.secret.lock().unwrap().clone().unwrap();
+    let saved = std::fs::read_to_string(repo.dir().join("credentials.json.signer-socket"))?;
+    assert!(saved.contains(&secret));
+    let config = std::fs::read_to_string(repo.dir().join(".git/config"))?;
+    assert!(!config.contains(&secret));
+
+    // Later commands present the secret and sign without asking again.
     assert_eq!(
-        signed_issue(&harness, &repo, "socket-again", None).await?,
+        signed_issue(&harness, &repo, "socket-login", None).await?,
         socket.state.keys.public_key()
+    );
+    assert_eq!(socket.state.logins_asked.load(Ordering::SeqCst), 1);
+    let state = inventory(&repo).await?;
+    assert_eq!(state["socket"]["active"], true);
+    assert_eq!(state["socket"]["npub"], npub);
+
+    // Logout logs ngit out in the signer, without asking.
+    run_ok(&repo, &["account", "logout", "--json"]).await?;
+    assert_eq!(repo.config("nostr.signer").await?, None);
+    assert_eq!(socket.state.disconnects.load(Ordering::SeqCst), 1);
+    assert!(!socket.state.logged_in(&socket.state.keys.public_key()));
+    assert!(!issue(&repo, "logged-out", None).await?.status.success());
+    // Logging out with nothing selected is not an error.
+    run_ok(&repo, &["account", "logout", "--json"]).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_expired_socket_login_fails_with_guidance_and_keeps_the_selection() -> Result<()> {
+    let (_harness, repo, socket) = fixture().await?;
+    let npub = socket.state.keys.public_key().to_bech32()?;
+    run_ok(
+        &repo,
+        &["account", "login", "--socket", "--local", "--offline"],
+    )
+    .await?;
+    // The signer forgets the login, as when it expires.
+    socket.state.logins.lock().unwrap().clear();
+    let output = issue(&repo, "expired", None).await?;
+    assert!(!output.status.success());
+    let error: Value = serde_json::from_slice(&output.stdout)?;
+    assert!(
+        error["error"]
+            .as_str()
+            .context("missing error")?
+            .contains("account login --socket")
+    );
+    // Saved selections only change when the user asks.
+    assert_eq!(
+        repo.config("nostr.signer").await?.as_deref(),
+        Some(npub.as_str())
+    );
+    assert_eq!(socket.state.logins_asked.load(Ordering::SeqCst), 1);
+    let state = inventory(&repo).await?;
+    assert_eq!(state["socket"]["active"], false);
+    assert!(
+        state["socket"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("not logged in")
     );
     Ok(())
 }
@@ -336,14 +458,23 @@ async fn same_identity_profile_keeps_its_own_backend() -> Result<()> {
 }
 
 #[tokio::test]
-async fn npub_prefers_non_active_socket_account_and_only_falls_back_when_absent() -> Result<()> {
+async fn explicit_npub_logs_in_once_then_prefers_the_socket_and_falls_back_when_logged_out()
+-> Result<()> {
     let (harness, repo, socket) = fixture().await?;
     let npub = socket.state.other.public_key().to_bech32()?;
+    // Asking for an account the signer isn't logged in to logs in, and the
+    // user must pick that account.
+    let output = issue(&repo, "picked-another", Some(&npub)).await?;
+    assert!(!output.status.success());
+    assert_eq!(socket.state.signed.load(Ordering::SeqCst), 0);
+    socket.state.pick_other.store(true, Ordering::SeqCst);
     // The identity is usable without any ngit credentials.
     assert_eq!(
         signed_issue(&harness, &repo, "socket-only-npub", Some(&npub)).await?,
         socket.state.other.public_key()
     );
+    let asked = socket.state.logins_asked.load(Ordering::SeqCst);
+    assert_eq!(asked, 2);
     login(&repo, &socket.state.other, "work").await?;
     let count = socket.state.signed.load(Ordering::SeqCst);
     assert_eq!(
@@ -351,6 +482,7 @@ async fn npub_prefers_non_active_socket_account_and_only_falls_back_when_absent(
         socket.state.other.public_key()
     );
     assert!(socket.state.signed.load(Ordering::SeqCst) > count);
+    assert_eq!(socket.state.logins_asked.load(Ordering::SeqCst), asked);
     assert_eq!(repo.config("nostr.signer").await?.as_deref(), Some("work"));
     run_ok(&repo, &["account", "login", &npub, "--local", "--offline"]).await?;
     assert_eq!(
@@ -393,42 +525,34 @@ async fn npub_prefers_non_active_socket_account_and_only_falls_back_when_absent(
         "restore socket",
     )
     .await?;
+    // Saved credentials sign for an account ngit is logged out of in the
+    // socket, without asking it to log in.
     let outside = Keys::generate();
-    // Replacing a profile with another identity is intentionally forbidden.
     login(&repo, &outside, "outside").await?;
+    let asked = socket.state.logins_asked.load(Ordering::SeqCst);
     assert_eq!(
         signed_issue(
             &harness,
             &repo,
-            "not-found-fallback",
+            "not-logged-in-fallback",
             Some(&outside.public_key().to_bech32()?)
         )
         .await?,
         outside.public_key()
     );
+    assert_eq!(socket.state.logins_asked.load(Ordering::SeqCst), asked);
     Ok(())
 }
 
 #[tokio::test]
 async fn socket_profiles_pin_an_account_and_logout_removes_only_the_binding() -> Result<()> {
     let (harness, repo, socket) = fixture().await?;
-    let output = run(&repo, &["account", "logout", "--json"]).await?;
-    assert!(!output.status.success());
-    let error: Value = serde_json::from_slice(&output.stdout)?;
-    assert!(
-        error["error"]
-            .as_str()
-            .context("missing error")?
-            .contains("nostr.signer-socket false")
-    );
+    socket.state.pick_other.store(true, Ordering::SeqCst);
     let npub = socket.state.other.public_key().to_bech32()?;
-    // socket is now an ordinary profile name. Save without changing fallback.
+    // socket is now an ordinary profile name. Save without selecting it.
     socket_profile(&repo, &npub, "socket").await?;
     assert_eq!(repo.config("nostr.signer").await?, None);
-    assert_eq!(
-        inventory(&repo).await?["socket"]["npub"],
-        socket.state.keys.public_key().to_bech32()?
-    );
+    assert_eq!(inventory(&repo).await?["socket"]["npub"], Value::Null);
     login(&repo, &socket.state.other, "work").await?;
     run_ok(
         &repo,
@@ -469,6 +593,7 @@ async fn socket_profiles_pin_an_account_and_logout_removes_only_the_binding() ->
 #[tokio::test]
 async fn inventory_reuses_socket_results_and_bounds_total_probe_time() -> Result<()> {
     let (_harness, repo, socket) = fixture().await?;
+    socket.state.pick_other.store(true, Ordering::SeqCst);
     let npub = socket.state.other.public_key().to_bech32()?;
     login(&repo, &socket.state.other, "work").await?;
     for alias in ["desktop", "backup"] {
@@ -530,6 +655,7 @@ async fn inventory_reuses_socket_results_and_bounds_total_probe_time() -> Result
 #[tokio::test]
 async fn unavailable_socket_profile_retains_its_metadata_and_error() -> Result<()> {
     let (_harness, repo, socket) = fixture().await?;
+    socket.state.pick_other.store(true, Ordering::SeqCst);
     let npub = socket.state.other.public_key().to_bech32()?;
     socket_profile(&repo, &npub, "desktop").await?;
     assert!(aliases_for(&inventory(&repo).await?, &npub).contains(&json!("desktop")));

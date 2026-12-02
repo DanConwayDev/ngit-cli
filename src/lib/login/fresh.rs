@@ -230,7 +230,7 @@ pub async fn fresh_login_or_signup(
         crate::report_message!(
             "info",
             "account_diagnostic",
-            "Selected this account through the local signer socket. Socket profiles pin this npub and backend; a bare npub selection prefers the socket but may use saved credentials if the account is absent."
+            "Logged in through the local signer socket. Socket profiles pin this npub and backend; a bare npub selection prefers the socket but may use saved credentials while ngit is logged out of the account there."
         );
     }
     Ok((signer, user_ref, saved_source))
