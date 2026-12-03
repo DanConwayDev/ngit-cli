@@ -69,8 +69,10 @@ Local signer socket (NIP-5F):
   checks every saved socket login without asking the signer anything.
 
   Logout removes the selection or profile and logs ngit out of that account
-  in the signer, unless another saved selection here still uses it (other
-  repositories are not searched) or --keep-credentials is given.
+  in the scope's signer, unless another saved selection here still uses it
+  (other repositories are not searched) or --keep-credentials is given. A
+  locked signer stops logout before anything is deleted. An unreachable one
+  only warns: revoke ngit's access in your signer app.
 
   Socket: nostr.signer-socket, else $NOSTR_SIGNER_SOCKET, else
   ~/.local/share/nostr/signer.sock. whoami reports its availability and the

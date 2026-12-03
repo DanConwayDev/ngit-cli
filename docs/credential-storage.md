@@ -277,15 +277,26 @@ exposes this separately in `socket`. Inventory probes are bounded, use only
 readiness.
 
 Logout removes ngit's selected profile and its binding as usual, then logs
-ngit out of that account in the signer with the protocol's `disconnect`,
-which never asks the user. It skips this while another selection in this
-repository, non-local Git config or a socket profile still uses the account.
-Selections in other repositories aren't searched; if one used the account, it
-asks to log in again next time. `--keep-credentials` keeps the signer's login
-too. An npub selection that signs through the socket names no stored
-credential, so removing it never needs the credential store (which may be
-unreachable, as without a session bus) and keeps any key stored for that npub. Logout never deletes the signer's keys, and `logout --all` does not log
-ngit out in the signer. `export-keys` cannot export a socket account's
+ngit out of that account with the protocol's `disconnect`, which never asks
+the user. It sends it to the socket the cleared scope signs through: `logout
+--global` reaches the global configuration's socket even where a repository
+overrides it. It skips this while another selection in this repository,
+non-local Git config or a socket profile still uses the account through that
+socket. Selections in other repositories aren't searched; if one used the
+account, it asks to log in again next time. `--keep-credentials` keeps the
+signer's login too.
+
+Logout decides what a bare npub selection holds by the same rule as signing.
+If the signer confirms ngit's login, the selection names no stored credential,
+so removing it never needs the credential store (which may be unreachable, as
+without a session bus) and keeps any key stored for that npub. If the signer
+has no login for it, or no socket is there, stored credentials are what sign
+and are what logout removes. A locked or unresponsive signer stops logout
+before anything is deleted; `--keep-credentials` still clears the selection.
+When the signer can't be reached to end a login, logout still succeeds
+locally and warns that ngit may still be able to sign as the account, so you
+can revoke it in your signer app. Logout never deletes the signer's keys, and
+`logout --all` does not log ngit out in the signer. `export-keys` cannot export a socket account's
 secrets.
 
 ```sh

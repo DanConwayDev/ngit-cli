@@ -728,6 +728,113 @@ async fn unavailable_socket_profile_retains_its_metadata_and_error() -> Result<(
     Ok(())
 }
 
+/// Run ngit with extra environment changes, bounded like `run`.
+async fn run_with(repo: &Repo, args: &[&str], env: &[(&str, Option<&str>)]) -> Result<Output> {
+    let mut command = repo.ngit(args);
+    for (key, value) in env {
+        match value {
+            Some(value) => command.env(key, value),
+            None => command.env_remove(key),
+        };
+    }
+    tokio::time::timeout(Duration::from_secs(30), command.kill_on_drop(true).output())
+        .await
+        .context("account command exceeded its deadline")?
+        .context("launch ngit")
+}
+
+#[tokio::test]
+async fn logout_while_the_signer_is_locked_deletes_nothing() -> Result<()> {
+    let (harness, repo, socket) = fixture().await?;
+    let npub = socket.state.keys.public_key().to_bech32()?;
+    // The same npub has a saved key and a socket login; the bare npub is
+    // selected, so it signs through the socket.
+    login(&repo, &socket.state.keys, "work").await?;
+    run_ok(
+        &repo,
+        &[
+            "account",
+            "login",
+            "--socket",
+            &npub,
+            "--local",
+            "--offline",
+        ],
+    )
+    .await?;
+    assert_eq!(
+        repo.config("nostr.signer").await?.as_deref(),
+        Some(npub.as_str())
+    );
+    socket.state.locked.store(true, Ordering::SeqCst);
+    // A locked signer can't say whether the socket or the key signs, so
+    // logout must stop before deleting anything.
+    let output = run(&repo, &["account", "logout", "--forget", "--json"]).await?;
+    assert!(!output.status.success());
+    assert_eq!(
+        repo.config("nostr.signer").await?.as_deref(),
+        Some(npub.as_str())
+    );
+    socket.state.locked.store(false, Ordering::SeqCst);
+    repo.git_ok(["config", "nostr.signer-socket", "false"], "disable socket")
+        .await?;
+    assert_eq!(
+        signed_issue(&harness, &repo, "key-kept", Some("work")).await?,
+        socket.state.keys.public_key()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn global_logout_disconnects_the_global_scopes_signer() -> Result<()> {
+    let (_harness, repo, local) = fixture().await?;
+    let other_dir = tempfile::tempdir()?;
+    let global_path = other_dir.path().join("signer.sock");
+    let global = Socket::start(&global_path).await?;
+    let global_config = other_dir.path().join("gitconfig");
+    std::fs::write(&global_config, "")?;
+    let env = [
+        ("NGITTEST", None),
+        ("NOSTR_SIGNER_SOCKET", None),
+        ("GIT_CONFIG_GLOBAL", Some(global_config.to_str().unwrap())),
+    ];
+    // Log in globally through the global scope's socket.
+    let git_global = |args: &[&str]| {
+        let mut command = std::process::Command::new("git");
+        command
+            .args(["config", "--file"])
+            .arg(&global_config)
+            .args(args);
+        assert!(command.status().unwrap().success());
+    };
+    git_global(&["nostr.signer-socket", global_path.to_str().unwrap()]);
+    repo.git_ok(
+        ["config", "--unset", "nostr.signer-socket"],
+        "use the global socket",
+    )
+    .await?;
+    success(&run_with(&repo, &["account", "login", "--socket", "--offline"], &env).await?);
+    let npub = global.state.keys.public_key().to_bech32()?;
+    assert!(std::fs::read_to_string(&global_config)?.contains(&npub));
+    // This repository overrides the socket; the global login's account
+    // still lives in the global scope's signer.
+    repo.git_ok(
+        [
+            "config",
+            "nostr.signer-socket",
+            repo.dir().join("signer.sock").to_str().unwrap(),
+        ],
+        "override the socket here",
+    )
+    .await?;
+    success(&run_with(&repo, &["account", "logout", "--global", "--json"], &env).await?);
+    assert!(!std::fs::read_to_string(&global_config)?.contains(&npub));
+    assert_eq!(global.state.disconnects.load(Ordering::SeqCst), 1);
+    assert_eq!(local.state.disconnects.load(Ordering::SeqCst), 0);
+    assert!(!global.state.logged_in(&global.state.keys.public_key()));
+    Ok(())
+}
+
 #[tokio::test]
 async fn sockets_with_the_same_relative_path_keep_separate_secrets() -> Result<()> {
     let (harness, first, first_socket) = fixture().await?;
@@ -815,5 +922,21 @@ async fn skill_status_never_asks_the_signer_to_log_in() -> Result<()> {
     let output = run(&repo, &["--signer", &npub, "skill", "status", "--json"]).await?;
     success(&output);
     assert_eq!(socket.state.logins_asked.load(Ordering::SeqCst), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn logout_with_the_signer_gone_warns_that_the_grant_remains() -> Result<()> {
+    let (_harness, repo, socket) = fixture().await?;
+    socket.state.pick_other.store(true, Ordering::SeqCst);
+    let npub = socket.state.other.public_key().to_bech32()?;
+    socket_profile(&repo, &npub, "desktop").await?;
+    // The signer app quits and removes its socket.
+    drop(socket);
+    std::fs::remove_file(repo.dir().join("signer.sock"))?;
+    let output = run_ok(&repo, &["account", "logout", "--profile", "desktop"]).await?;
+    let stderr = String::from_utf8_lossy(&output.stderr).to_lowercase();
+    assert!(stderr.contains(&npub), "{stderr}");
+    assert!(stderr.contains("revoke"), "{stderr}");
     Ok(())
 }

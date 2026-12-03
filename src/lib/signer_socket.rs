@@ -61,10 +61,16 @@ const ERROR_NOT_LOGGED_IN: i64 = 4;
 const ERROR_INTERNAL: i64 = 10;
 const KNOWN_ERRORS: [i64; 6] = [1, 2, 3, ERROR_NOT_LOGGED_IN, 5, ERROR_INTERNAL];
 
-/// Test processes may use an explicit isolated socket, never the default or
-/// one from the environment.
-#[cfg(unix)]
+/// The socket ngit signs through in this context, if it exists.
 pub fn socket_path(git_repo: &Option<&Repo>) -> Result<Option<PathBuf>> {
+    Ok(socket_location(git_repo)?.filter(|path| path.exists()))
+}
+
+/// Where the socket is configured to be, whether or not a signer is there;
+/// `None` when socket signing is off. Test processes may use an explicit
+/// isolated socket, never the default or one from the environment.
+#[cfg(unix)]
+pub fn socket_location(git_repo: &Option<&Repo>) -> Result<Option<PathBuf>> {
     let configured = match git_repo {
         Some(repo) => repo.get_git_config_item("nostr.signer-socket", None),
         None => get_git_config_item_global(git_repo, "nostr.signer-socket"),
@@ -81,12 +87,12 @@ pub fn socket_path(git_repo: &Option<&Repo>) -> Result<Option<PathBuf>> {
             },
         },
     };
-    Ok(path.exists().then_some(path))
+    Ok(Some(path))
 }
 
 /// Socket discovery is disabled on platforms without the Unix transport.
 #[cfg(not(unix))]
-pub fn socket_path(_git_repo: &Option<&Repo>) -> Result<Option<PathBuf>> {
+pub fn socket_location(_git_repo: &Option<&Repo>) -> Result<Option<PathBuf>> {
     Ok(None)
 }
 
@@ -364,6 +370,8 @@ struct Connection {
     writer: OwnedWriteHalf,
     /// What the signer's greeting says this connection may call.
     supported_methods: Vec<String>,
+    /// The signer's name from its greeting, for display only.
+    name: Option<String>,
 }
 
 #[cfg(unix)]
@@ -380,6 +388,7 @@ impl Connection {
             reader: BufReader::new(read),
             writer,
             supported_methods: Vec::new(),
+            name: None,
         };
         // The signer greets first, naming itself and its methods.
         let greeting = timeout(CONNECT_TIMEOUT, connection.read_message())
@@ -388,6 +397,12 @@ impl Connection {
         let Some(methods) = greeting.get("supported_methods").and_then(Value::as_array) else {
             bail!("the signer socket didn't greet as a NIP-5F signer");
         };
+        connection.name = greeting
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_string);
         connection.supported_methods = methods
             .iter()
             .filter_map(Value::as_str)
@@ -431,6 +446,22 @@ impl Connection {
         }
     }
 }
+
+/// Why ngit couldn't log out of an account in the signer, naming the signer
+/// when its greeting did.
+#[derive(Debug)]
+pub struct DisconnectFailure {
+    pub signer: Option<String>,
+    pub error: anyhow::Error,
+}
+
+impl std::fmt::Display for DisconnectFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:#}", self.error)
+    }
+}
+
+impl std::error::Error for DisconnectFailure {}
 
 /// An error the signer answered with.
 #[derive(Debug)]
@@ -490,6 +521,14 @@ impl Channel {
             next_id: AtomicU64::new(1),
             secret: std::sync::Mutex::new(secret),
         })
+    }
+
+    async fn signer_name(&self) -> Option<String> {
+        self.connection
+            .lock()
+            .await
+            .as_ref()
+            .and_then(|connection| connection.name.clone())
     }
 
     fn secret(&self) -> Option<String> {
@@ -714,11 +753,18 @@ pub async fn ping(path: PathBuf, account: Option<PublicKey>) -> Result<()> {
 /// Log ngit out of `account` in the signer. Never asks the user, and succeeds
 /// whether or not ngit was logged in to it.
 #[cfg(unix)]
-pub async fn disconnect(path: PathBuf, account: PublicKey) -> Result<()> {
-    let channel = Channel::open(path).await?;
+pub async fn disconnect(path: PathBuf, account: PublicKey) -> Result<(), DisconnectFailure> {
+    let channel = Channel::open(path)
+        .await
+        .map_err(|error| DisconnectFailure {
+            signer: None,
+            error,
+        })?;
+    let signer = channel.signer_name().await;
     channel
         .call("disconnect", vec![json!(account.to_hex())])
-        .await?;
+        .await
+        .map_err(|error| DisconnectFailure { signer, error })?;
     Ok(())
 }
 
@@ -979,6 +1025,7 @@ mod tests {
                 reader: BufReader::new(read),
                 writer,
                 supported_methods: vec!["sign_event".to_string()],
+                name: None,
             })),
             next_id: AtomicU64::new(1),
             secret: std::sync::Mutex::new(None),
@@ -1012,6 +1059,7 @@ mod tests {
                 reader: BufReader::new(read),
                 writer,
                 supported_methods: vec!["ping".to_string()],
+                name: None,
             })),
             next_id: AtomicU64::new(1),
             secret: std::sync::Mutex::new(None),

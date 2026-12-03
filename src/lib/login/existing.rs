@@ -633,28 +633,58 @@ pub fn socket_selection(git_repo: &Option<&Repo>) -> Result<SocketSelection> {
     Ok(SocketSelection::Unselected)
 }
 
-/// Accounts that saved selections here may sign as through the local signer:
-/// npub selections in this repository and non-local Git config, and socket
-/// profiles. Other repositories' selections are not searched.
-pub fn socket_account_references(git_repo: &Option<&Repo>) -> Result<BTreeSet<PublicKey>> {
-    let mut accounts = BTreeSet::new();
+/// Socket accounts saved selections here may still sign as, with the socket
+/// each scope signs through. Other repositories' selections are not searched.
+#[derive(Debug, Default)]
+pub struct SocketReferences {
+    /// npub selections and socket-profile selections, by canonical socket.
+    scoped: BTreeSet<(std::path::PathBuf, PublicKey)>,
+    /// Socket profiles, which any context may select.
+    profiles: BTreeSet<PublicKey>,
+}
+
+impl SocketReferences {
+    pub fn uses(&self, socket: Option<&std::path::Path>, account: &PublicKey) -> bool {
+        self.profiles.contains(account)
+            || socket.is_some_and(|socket| {
+                self.scoped
+                    .contains(&(signer_socket::canonical_path(socket), *account))
+            })
+    }
+}
+
+pub fn socket_account_references(git_repo: &Option<&Repo>) -> Result<SocketReferences> {
+    let mut references = SocketReferences::default();
     for scope in selection_scopes(git_repo) {
-        if let Some(selector) = config_value(git_repo, scope, "nostr.signer")? {
-            let target = resolve_selector_npub(git_repo, &selector)?;
-            if selector.starts_with("npub1")
-                || target.credential.as_deref() == Some(credential_store::SOCKET_BINDING)
-            {
-                accounts.insert(PublicKey::parse(&target.npub)?);
-            }
+        let Some(selector) = config_value(git_repo, scope, "nostr.signer")? else {
+            continue;
+        };
+        let target = resolve_selector_npub(git_repo, &selector)?;
+        if !selector.starts_with("npub1")
+            && target.credential.as_deref() != Some(credential_store::SOCKET_BINDING)
+        {
+            continue;
+        }
+        // The socket this scope signs through: a repository's own setting
+        // applies to its local login, Git's non-local config to the others.
+        let socket = match scope {
+            ConfigScope::Local => signer_socket::socket_location(git_repo)?,
+            ConfigScope::Global | ConfigScope::System => signer_socket::socket_location(&None)?,
+        };
+        if let Some(socket) = socket {
+            references.scoped.insert((
+                signer_socket::canonical_path(&socket),
+                PublicKey::parse(&target.npub)?,
+            ));
         }
     }
     for alias in configured_alias_names(git_repo)? {
         let target = resolve_selector_npub(git_repo, &alias)?;
         if target.credential.as_deref() == Some(credential_store::SOCKET_BINDING) {
-            accounts.insert(PublicKey::parse(&target.npub)?);
+            references.profiles.insert(PublicKey::parse(&target.npub)?);
         }
     }
-    Ok(accounts)
+    Ok(references)
 }
 
 fn config_value(git_repo: &Option<&Repo>, scope: ConfigScope, key: &str) -> Result<Option<String>> {

@@ -39,8 +39,14 @@ pub async fn ping(_path: PathBuf, _account: Option<PublicKey>) -> Result<()> {
     bail!(UNSUPPORTED)
 }
 
-pub async fn disconnect(_path: PathBuf, _account: PublicKey) -> Result<()> {
-    bail!(UNSUPPORTED)
+pub async fn disconnect(
+    _path: PathBuf,
+    _account: PublicKey,
+) -> Result<(), super::DisconnectFailure> {
+    Err(super::DisconnectFailure {
+        signer: None,
+        error: anyhow::anyhow!(UNSUPPORTED),
+    })
 }
 
 #[cfg(test)]
@@ -59,7 +65,9 @@ mod tests {
                 .map(|_| ()),
             SocketSigner::login(path.clone(), None).await.map(|_| ()),
             ping(path.clone(), Some(account)).await,
-            disconnect(path, account).await,
+            disconnect(path, account)
+                .await
+                .map_err(|failure| failure.error),
         ] {
             assert!(result.unwrap_err().to_string().contains("not supported"));
         }

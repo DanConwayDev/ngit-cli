@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, path::PathBuf};
 
 use anyhow::{Context, Result, bail};
 use ngit::{
@@ -52,6 +52,7 @@ const LOGIN_CONFIG_ITEMS: [&str; 5] = [
     "nostr.signer",
 ];
 
+#[allow(clippy::too_many_lines)]
 pub async fn launch(args: &SubCommandArgs, signer: SignerParams<'_>) -> Result<()> {
     let repo = Repo::discover().ok();
     if args.local && repo.is_none() {
@@ -99,23 +100,31 @@ pub async fn launch(args: &SubCommandArgs, signer: SignerParams<'_>) -> Result<(
     // Resolve every affected scope before deleting metadata that it may use.
     let mut selected_scopes = Vec::new();
     let mut entries = target.clone().unwrap_or_default();
+    // Socket logins to end, each with the socket its scope signs through.
+    let mut socket_accounts = Vec::new();
     for scope in scopes {
         if !has_login_config(scope)? {
             continue;
         }
-        let scoped_entries = scope_entries(scope).await;
+        let login = scope_login(scope).await;
         if let Some(target) = &target {
             let selected = get_git_config_item(&scope, "nostr.signer")?;
             let matches = selected.as_deref() == selector
-                || scoped_entries
+                || login
                     .as_ref()
-                    .is_ok_and(|items| items.iter().any(|item| target.contains(item)));
+                    .is_ok_and(|found| found.entries.iter().any(|item| target.contains(item)));
             if !matches {
                 continue;
             }
+            if let Ok(found) = login {
+                socket_accounts.extend(found.socket);
+            }
         } else {
-            match scoped_entries {
-                Ok(found) => entries = found,
+            match login {
+                Ok(found) => {
+                    entries = found.entries;
+                    socket_accounts.extend(found.socket);
+                }
                 Err(error) if args.keep_credentials => {
                     eprintln!("could not identify stored credentials; clearing only the selection: {error:#}");
                 }
@@ -137,77 +146,105 @@ pub async fn launch(args: &SubCommandArgs, signer: SignerParams<'_>) -> Result<(
         report_remaining(repo.as_ref())?;
         return list_saved_profiles().await;
     }
-    let socket_accounts = if args.keep_credentials {
-        Vec::new()
-    } else {
-        socket_candidates(repo.as_ref(), selector, &selected_scopes)?
-    };
+    if let Some(selector) = selector.filter(|_| !args.keep_credentials) {
+        socket_accounts.extend(target_socket_account(repo.as_ref(), selector).await?);
+    }
     apply_logout(args, &selected_scopes, &entries)?;
-    disconnect_socket_accounts(repo.as_ref(), socket_accounts).await?;
+    if !args.keep_credentials {
+        disconnect_socket_accounts(repo.as_ref(), socket_accounts).await?;
+    }
     report_remaining(repo.as_ref())?;
     list_saved_profiles().await
 }
 
-/// Socket accounts a selection or profile being removed may sign as.
-fn socket_candidates(
-    repo: Option<&Repo>,
-    selector: Option<&str>,
-    scopes: &[Option<&Repo>],
-) -> Result<Vec<PublicKey>> {
-    let mut selectors = Vec::new();
-    for scope in scopes {
-        if let Some(selected) = get_git_config_item(scope, "nostr.signer")? {
-            selectors.push((*scope, selected));
-        }
-    }
-    if let Some(selector) = selector {
-        selectors.push((repo, selector.to_string()));
-    }
-    let mut accounts = Vec::new();
-    for (scope, selector) in selectors {
-        // Display names and broken selections never named a socket account.
-        let Ok(target) = resolve_selector_npub(&scope, &selector) else {
-            continue;
-        };
-        if selector.starts_with("npub1")
-            || target.credential.as_deref() == Some(credential_store::SOCKET_BINDING)
-        {
-            accounts.push(PublicKey::parse(&target.npub)?);
-        }
-    }
-    Ok(accounts)
+/// A socket login a removed selection or profile may hold: the account, and
+/// the socket that the scope being cleared signs through (`None` when socket
+/// signing is off there).
+struct SocketAccount {
+    socket: Option<PathBuf>,
+    account: PublicKey,
 }
 
-/// Log ngit out of socket accounts that nothing saved here selects any more.
-/// Selections in other repositories aren't searched; they log in again.
-async fn disconnect_socket_accounts(repo: Option<&Repo>, accounts: Vec<PublicKey>) -> Result<()> {
+/// The socket login an explicitly named profile or account may hold, judged
+/// in this repository's context.
+async fn target_socket_account(
+    repo: Option<&Repo>,
+    selector: &str,
+) -> Result<Option<SocketAccount>> {
+    // Display names and broken selectors never named a socket account.
+    let Ok(target) = resolve_selector_npub(&repo, selector) else {
+        return Ok(None);
+    };
+    let account = PublicKey::parse(&target.npub)?;
+    if target.credential.as_deref() == Some(credential_store::SOCKET_BINDING) {
+        let socket = ngit::signer_socket::socket_location(&repo)?;
+        return Ok(Some(SocketAccount { socket, account }));
+    }
+    if !selector.starts_with("npub1") {
+        return Ok(None);
+    }
+    // Removing a whole account goes ahead even if the signer can't answer;
+    // ending its socket login then warns.
+    Ok(match socket_use(repo, account).await {
+        Ok(SocketUse::Signs(socket) | SocketUse::Unreachable(socket)) => Some(SocketAccount {
+            socket: Some(socket),
+            account,
+        }),
+        Ok(SocketUse::No) => None,
+        Err(_) => Some(SocketAccount {
+            socket: ngit::signer_socket::socket_location(&repo)?,
+            account,
+        }),
+    })
+}
+
+/// Log ngit out of socket accounts that nothing saved here selects any more,
+/// in the socket each was selected through. Selections in other repositories
+/// aren't searched; they log in again. Logout has already succeeded locally,
+/// so a signer that can't be reached only warns.
+async fn disconnect_socket_accounts(
+    repo: Option<&Repo>,
+    accounts: Vec<SocketAccount>,
+) -> Result<()> {
     if accounts.is_empty() {
         return Ok(());
     }
-    let Some(path) = ngit::signer_socket::socket_path(&repo)? else {
-        return Ok(());
-    };
     // Only log out of an account nothing else here may still use.
     let remaining = match socket_account_references(&repo) {
         Ok(remaining) => remaining,
         Err(error) => {
             eprintln!(
-                "warning: could not check whether saved profiles still use the local signer, so ngit stays logged in to it there; revoke it in your signer application if unused: {error:#}"
+                "warning: could not check whether saved profiles still use the local signer, so ngit stays logged in to it there; revoke it in your signer app if unused: {error:#}"
             );
             return Ok(());
         }
     };
     let mut done = BTreeSet::new();
-    for account in accounts {
-        if remaining.contains(&account) || !done.insert(account) {
+    for SocketAccount { socket, account } in accounts {
+        let key = (
+            socket.as_deref().map(ngit::signer_socket::canonical_path),
+            account,
+        );
+        if remaining.uses(socket.as_deref(), &account) || !done.insert(key) {
             continue;
         }
         let npub = account.to_bech32()?;
-        match ngit::signer_socket::disconnect(path.clone(), account).await {
+        let revoke = format!("ngit may still be able to sign as {npub}; revoke its access in");
+        let Some(socket) = socket.filter(|socket| socket.exists()) else {
+            eprintln!(
+                "warning: couldn't reach your signer app to log ngit out of {npub}: its socket is off or missing. {revoke} your signer app."
+            );
+            continue;
+        };
+        match ngit::signer_socket::disconnect(socket, account).await {
             Ok(()) => eprintln!("logged ngit out of {npub} in the local signer"),
-            Err(error) => eprintln!(
-                "warning: could not log ngit out of {npub} in the local signer; revoke it in your signer application: {error:#}"
-            ),
+            Err(failure) => {
+                let signer = failure.signer.as_deref().unwrap_or("your signer app");
+                eprintln!(
+                    "warning: couldn't log ngit out of {npub} in {signer}: {:#}. {revoke} {signer}.",
+                    failure.error
+                );
+            }
         }
     }
     Ok(())
@@ -345,13 +382,58 @@ async fn target_entries(
     credential_store::selection_entries(&target.npub, target.credential.as_deref())
 }
 
-async fn scope_entries(scope: Option<&Repo>) -> Result<Vec<String>> {
+/// What a scope's login holds: the stored credentials to forget, and the
+/// socket login to end.
+struct ScopeLogin {
+    entries: Vec<String>,
+    socket: Option<SocketAccount>,
+}
+
+async fn scope_login(scope: Option<&Repo>) -> Result<ScopeLogin> {
     // The explicit selector is authoritative over leftover legacy fields.
     if let Some(selector) = get_git_config_item(&scope, "nostr.signer")? {
-        if socket_signs_for(scope, &selector).await? {
-            return Ok(Vec::new());
+        let target = resolve_selector_npub(&scope, &selector)?;
+        if target.credential.as_deref() == Some(credential_store::SOCKET_BINDING) {
+            return Ok(ScopeLogin {
+                entries: target_entries(scope, &selector, false).await?,
+                socket: Some(SocketAccount {
+                    socket: ngit::signer_socket::socket_location(&scope)?,
+                    account: PublicKey::parse(&target.npub)?,
+                }),
+            });
         }
-        return target_entries(scope, &selector, false).await;
+        if selector.starts_with("npub1") {
+            let account = PublicKey::parse(&target.npub)?;
+            match socket_use(scope, account).await? {
+                // The socket signs, so the selection names no stored
+                // credential, and removing it never needs the credential
+                // store (which may be unreachable, as with no session bus).
+                SocketUse::Signs(socket) => {
+                    return Ok(ScopeLogin {
+                        entries: Vec::new(),
+                        socket: Some(SocketAccount {
+                            socket: Some(socket),
+                            account,
+                        }),
+                    });
+                }
+                // As in signing, stored credentials sign without a socket.
+                SocketUse::Unreachable(socket) => {
+                    return Ok(ScopeLogin {
+                        entries: target_entries(scope, &selector, false).await?,
+                        socket: Some(SocketAccount {
+                            socket: Some(socket),
+                            account,
+                        }),
+                    });
+                }
+                SocketUse::No => {}
+            }
+        }
+        return Ok(ScopeLogin {
+            entries: target_entries(scope, &selector, false).await?,
+            socket: None,
+        });
     }
     // Legacy direct pointers remain removable even when their record is bad.
     let mut pointers = Vec::new();
@@ -362,25 +444,48 @@ async fn scope_entries(scope: Option<&Repo>) -> Result<Vec<String>> {
             }
         }
     }
-    if !pointers.is_empty() {
-        return Ok(pointers);
-    }
-    Ok(Vec::new())
+    Ok(ScopeLogin {
+        entries: pointers,
+        socket: None,
+    })
 }
 
-/// Whether an npub selection signs through the local signer, which holds no
-/// credential of ngit's: ngit is logged in to the account there, so it is
-/// preferred over any stored credential for the npub. Removing the selection
-/// then needs no credential store, which may be unreachable (no session bus).
-async fn socket_signs_for(scope: Option<&Repo>, selector: &str) -> Result<bool> {
-    if !selector.starts_with("npub1") {
-        return Ok(false);
-    }
-    let Some(path) = ngit::signer_socket::socket_path(&scope)? else {
-        return Ok(false);
+/// How an npub selection in `scope` signs, by the same rule as signing.
+enum SocketUse {
+    /// ngit is logged in to it in the socket, which signs for it.
+    Signs(PathBuf),
+    /// No signer listens where ngit once logged in, so stored credentials
+    /// would sign; the socket may still hold a login.
+    Unreachable(PathBuf),
+    /// The socket is off, never used, or has no login for it (error 4).
+    No,
+}
+
+async fn socket_use(scope: Option<&Repo>, account: PublicKey) -> Result<SocketUse> {
+    let Some(socket) = ngit::signer_socket::socket_location(&scope)? else {
+        return Ok(SocketUse::No);
     };
-    let account = PublicKey::parse(selector).context("selected npub is invalid")?;
-    Ok(ngit::signer_socket::ping(path, Some(account)).await.is_ok())
+    if !socket.exists() {
+        let logged_in_before = credential_store::signer_socket_secret(&socket)
+            .ok()
+            .flatten()
+            .is_some();
+        return Ok(if logged_in_before {
+            SocketUse::Unreachable(socket)
+        } else {
+            SocketUse::No
+        });
+    }
+    match ngit::signer_socket::ping(socket.clone(), Some(account)).await {
+        Ok(()) => Ok(SocketUse::Signs(socket)),
+        Err(error) if ngit::signer_socket::is_not_found(&error) => Ok(SocketUse::No),
+        // A locked or unresponsive signer can't say which backend signs, so
+        // nothing may be deleted on a guess.
+        Err(error) => Err(error.context(format!(
+            "cannot tell whether {} signs through the local signer, so nothing changed. Unlock or start your signer app and retry, or use --keep-credentials to clear only the selection",
+            account.to_bech32()?
+        ))),
+    }
 }
 
 fn has_login_config(scope: Option<&Repo>) -> Result<bool> {
