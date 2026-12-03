@@ -1075,7 +1075,34 @@ thread_local! {
 
 /// The client secret the signer at `socket` last gave ngit, if any.
 pub fn signer_socket_secret(socket: &Path) -> Result<Option<String>> {
-    file_store::get_value_at(&signer_socket_secrets_path()?, &socket.to_string_lossy())
+    file_store::get_value_at(&signer_socket_secrets_path()?, &signer_socket_key(socket))
+}
+
+/// The store key for a socket: its canonical absolute path, so a relative
+/// path names the socket it reaches from here. Paths that aren't UTF-8 keep
+/// their bytes, hex-encoded; canonical paths start with `/`, so the two forms
+/// can't collide.
+fn signer_socket_key(socket: &Path) -> String {
+    let socket = crate::signer_socket::canonical_path(socket);
+    if let Some(path) = socket.to_str() {
+        return path.to_string();
+    }
+    #[cfg(unix)]
+    {
+        use std::{fmt::Write, os::unix::ffi::OsStrExt};
+        socket
+            .as_os_str()
+            .as_bytes()
+            .iter()
+            .fold("bytes:".to_string(), |mut key, byte| {
+                let _ = write!(key, "{byte:02x}");
+                key
+            })
+    }
+    #[cfg(not(unix))]
+    {
+        socket.to_string_lossy().into_owned()
+    }
 }
 
 /// Open the lock that keeps ngit's logins to local signers one process at a
@@ -1111,7 +1138,7 @@ pub fn signer_socket_login_lock() -> Result<std::fs::File> {
 pub fn store_signer_socket_secret(socket: &Path, secret: &str) -> Result<()> {
     file_store::set_value_at(
         &signer_socket_secrets_path()?,
-        &socket.to_string_lossy(),
+        &signer_socket_key(socket),
         secret,
     )
 }
@@ -2186,6 +2213,30 @@ mod file_store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signer_socket_keys_are_absolute_and_keep_path_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (one, two) = (dir.path().join("one"), dir.path().join("two"));
+        for directory in [&one, &two] {
+            std::fs::create_dir(directory).unwrap();
+            std::fs::write(directory.join("signer.sock"), "").unwrap();
+        }
+        let (one, two) = (
+            signer_socket_key(&one.join("signer.sock")),
+            signer_socket_key(&two.join("signer.sock")),
+        );
+        assert_ne!(one, two);
+        assert!(one.starts_with('/'));
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let raw = dir.path().join(std::ffi::OsStr::from_bytes(b"s\xffock"));
+            let key = signer_socket_key(&raw);
+            assert!(key.starts_with("bytes:"));
+            assert!(key.ends_with("73ff6f636b"));
+        }
+    }
 
     #[test]
     fn pointer_round_trip_and_verification() -> Result<()> {

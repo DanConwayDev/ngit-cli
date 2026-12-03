@@ -233,8 +233,9 @@ saved login with the protocol's `ping`, which never asks the user anything.
 Without a selected login nothing signs, even when the socket is up.
 
 The signer may give ngit a client secret with any response, which identifies
-ngit to it next time. ngit keeps the latest one per socket path in
-`signer-socket.json` in its data directory, a user-only file (0600 in a 0700
+ngit to it next time. ngit keeps the latest one per socket, by its absolute
+path (a relative `nostr.signer-socket` names a different socket in each
+directory), in `signer-socket.json` in its data directory, a user-only file (0600 in a 0700
 directory), never in Git config, and presents it whenever it connects. Logins
 through the socket happen one ngit process at a time, so concurrent first runs
 can't end up with different secrets.

@@ -727,3 +727,35 @@ async fn unavailable_socket_profile_retains_its_metadata_and_error() -> Result<(
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn sockets_with_the_same_relative_path_keep_separate_secrets() -> Result<()> {
+    let (harness, first, first_socket) = fixture().await?;
+    let (_other_harness, mut second, second_socket) = fixture().await?;
+    // Both repositories name `signer.sock`, meaning their own sockets, and
+    // share ngit's data.
+    second.set_env(
+        "NGIT_KEYRING_FILE",
+        first.dir().join("credentials.json").to_str().unwrap(),
+    );
+    for repo in [&first, &second] {
+        repo.git_ok(
+            ["config", "nostr.signer-socket", "signer.sock"],
+            "relative socket",
+        )
+        .await?;
+        run_ok(
+            repo,
+            &["account", "login", "--socket", "--local", "--offline"],
+        )
+        .await?;
+    }
+    // The second login must not replace the first signer's secret.
+    assert_eq!(
+        signed_issue(&harness, &first, "first-still-logged-in", None).await?,
+        first_socket.state.keys.public_key()
+    );
+    assert_eq!(first_socket.state.logins_asked.load(Ordering::SeqCst), 1);
+    assert_eq!(second_socket.state.logins_asked.load(Ordering::SeqCst), 1);
+    Ok(())
+}

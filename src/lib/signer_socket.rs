@@ -90,6 +90,15 @@ pub fn socket_path(_git_repo: &Option<&Repo>) -> Result<Option<PathBuf>> {
     Ok(None)
 }
 
+/// One name for a socket however it was written: absolute, with symlinks
+/// resolved when it exists. A relative `signer.sock` means a different socket
+/// in each directory.
+pub fn canonical_path(path: &std::path::Path) -> PathBuf {
+    std::fs::canonicalize(path)
+        .or_else(|_| std::path::absolute(path))
+        .unwrap_or_else(|_| path.to_path_buf())
+}
+
 /// Live signing uses the transport's normal deadlines. Inventory shares a
 /// bounded snapshot, including failures, for the lifetime of one command.
 /// Probes only `ping`, so they never ask the user anything.
