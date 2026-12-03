@@ -279,7 +279,9 @@ which never asks the user. It skips this while another selection in this
 repository, non-local Git config or a socket profile still uses the account.
 Selections in other repositories aren't searched; if one used the account, it
 asks to log in again next time. `--keep-credentials` keeps the signer's login
-too. Logout never deletes the signer's keys, and `logout --all` does not log
+too. An npub selection that signs through the socket names no stored
+credential, so removing it never needs the credential store (which may be
+unreachable, as without a session bus) and keeps any key stored for that npub. Logout never deletes the signer's keys, and `logout --all` does not log
 ngit out in the signer. `export-keys` cannot export a socket account's
 secrets.
 

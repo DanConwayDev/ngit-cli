@@ -401,6 +401,31 @@ async fn socket_login_is_saved_and_logout_disconnects_it() -> Result<()> {
 }
 
 #[tokio::test]
+async fn socket_logout_needs_no_credential_store() -> Result<()> {
+    let (_harness, repo, socket) = fixture().await?;
+    run_ok(
+        &repo,
+        &["account", "login", "--socket", "--local", "--offline"],
+    )
+    .await?;
+    // A socket login holds no credential, so an unreachable OS store (no
+    // session bus, say) must not stop logout.
+    let output = tokio::time::timeout(
+        Duration::from_secs(30),
+        repo.ngit(["account", "logout", "--json"])
+            .env("NGIT_TEST_OS_STORE_UNAVAILABLE", "true")
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await??;
+    success(&output);
+    assert_eq!(repo.config("nostr.signer").await?, None);
+    assert_eq!(socket.state.disconnects.load(Ordering::SeqCst), 1);
+    assert!(!socket.state.logged_in(&socket.state.keys.public_key()));
+    Ok(())
+}
+
+#[tokio::test]
 async fn an_expired_socket_login_fails_with_guidance_and_keeps_the_selection() -> Result<()> {
     let (_harness, repo, socket) = fixture().await?;
     let npub = socket.state.keys.public_key().to_bech32()?;

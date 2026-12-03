@@ -187,7 +187,16 @@ async fn disconnect_socket_accounts(repo: Option<&Repo>, accounts: Vec<PublicKey
     let Some(path) = ngit::signer_socket::socket_path(&repo)? else {
         return Ok(());
     };
-    let remaining = socket_account_references(&repo)?;
+    // Only log out of an account nothing else here may still use.
+    let remaining = match socket_account_references(&repo) {
+        Ok(remaining) => remaining,
+        Err(error) => {
+            eprintln!(
+                "warning: could not check whether saved profiles still use the local signer, so ngit stays logged in to it there; revoke it in your signer application if unused: {error:#}"
+            );
+            return Ok(());
+        }
+    };
     let mut done = BTreeSet::new();
     for account in accounts {
         if remaining.contains(&account) || !done.insert(account) {
@@ -339,6 +348,9 @@ async fn target_entries(
 async fn scope_entries(scope: Option<&Repo>) -> Result<Vec<String>> {
     // The explicit selector is authoritative over leftover legacy fields.
     if let Some(selector) = get_git_config_item(&scope, "nostr.signer")? {
+        if socket_signs_for(scope, &selector).await? {
+            return Ok(Vec::new());
+        }
         return target_entries(scope, &selector, false).await;
     }
     // Legacy direct pointers remain removable even when their record is bad.
@@ -354,6 +366,21 @@ async fn scope_entries(scope: Option<&Repo>) -> Result<Vec<String>> {
         return Ok(pointers);
     }
     Ok(Vec::new())
+}
+
+/// Whether an npub selection signs through the local signer, which holds no
+/// credential of ngit's: ngit is logged in to the account there, so it is
+/// preferred over any stored credential for the npub. Removing the selection
+/// then needs no credential store, which may be unreachable (no session bus).
+async fn socket_signs_for(scope: Option<&Repo>, selector: &str) -> Result<bool> {
+    if !selector.starts_with("npub1") {
+        return Ok(false);
+    }
+    let Some(path) = ngit::signer_socket::socket_path(&scope)? else {
+        return Ok(false);
+    };
+    let account = PublicKey::parse(selector).context("selected npub is invalid")?;
+    Ok(ngit::signer_socket::ping(path, Some(account)).await.is_ok())
 }
 
 fn has_login_config(scope: Option<&Repo>) -> Result<bool> {

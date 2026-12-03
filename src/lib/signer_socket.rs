@@ -668,7 +668,9 @@ fn with_login_guidance(error: anyhow::Error, account: &PublicKey) -> anyhow::Err
     }
 }
 
-/// The answer to request `id`, skipping lines without one.
+/// The answer to request `id`, skipping lines without one. An error the
+/// signer couldn't match to a request has `"id": null`; a channel sends one
+/// request at a time, so it answers the one waiting.
 #[cfg(unix)]
 async fn read_response(connection: &mut Connection, id: &str) -> Result<Value> {
     loop {
@@ -676,6 +678,9 @@ async fn read_response(connection: &mut Connection, id: &str) -> Result<Value> {
         match message.get("id") {
             Some(Value::String(got)) if got == id => return Ok(message),
             Some(Value::Number(got)) if got.to_string() == id => return Ok(message),
+            Some(Value::Null) if message.get("error").is_some_and(Value::is_object) => {
+                return Ok(message);
+            }
             _ => {}
         }
     }
@@ -928,6 +933,39 @@ mod tests {
         timeout(Duration::from_secs(1), peer.read_to_end(&mut received)).await??;
         assert!(!received.is_empty());
         assert!(received.len() < payload.len());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_unmatched_error_answers_the_waiting_request() -> Result<()> {
+        let (stream, peer) = UnixStream::pair()?;
+        let (read, writer) = stream.into_split();
+        let channel = Channel {
+            path: PathBuf::from("unused.sock"),
+            connection: Mutex::new(Some(Connection {
+                reader: BufReader::new(read),
+                writer,
+                supported_methods: vec!["ping".to_string()],
+            })),
+            next_id: AtomicU64::new(1),
+            secret: std::sync::Mutex::new(None),
+        };
+        tokio::spawn(async move {
+            let (read, mut write) = peer.into_split();
+            let mut lines = BufReader::new(read).lines();
+            lines.next_line().await.unwrap();
+            // Lines without an id are ignored; a null id is an unmatched error.
+            write
+                .write_all(b"{\"event\":\"x\"}\n{\"id\":null,\"result\":null,\"error\":{\"code\":1,\"message\":\"invalid request\"}}\n")
+                .await
+                .unwrap();
+            std::future::pending::<()>().await;
+        });
+        let error = timeout(Duration::from_secs(5), channel.call("ping", vec![]))
+            .await?
+            .unwrap_err();
+        let error = error.downcast_ref::<SignerSocketError>().unwrap();
+        assert_eq!(error.code, 1);
         Ok(())
     }
 
