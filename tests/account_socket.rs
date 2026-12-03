@@ -759,3 +759,61 @@ async fn sockets_with_the_same_relative_path_keep_separate_secrets() -> Result<(
     assert_eq!(second_socket.state.logins_asked.load(Ordering::SeqCst), 1);
     Ok(())
 }
+
+#[tokio::test]
+async fn an_invalid_socket_login_sends_no_login_request() -> Result<()> {
+    let (_harness, repo, socket) = fixture().await?;
+    let output = run(
+        &repo,
+        &[
+            "account",
+            "login",
+            "--socket",
+            "--profile",
+            "desktop",
+            "--no-activate",
+            "--secret-storage",
+            "git-config",
+            "--offline",
+        ],
+    )
+    .await?;
+    assert!(!output.status.success());
+    let output = run(
+        &repo,
+        &[
+            "account",
+            "login",
+            "--socket",
+            "--profile",
+            "desktop",
+            "--secret-storage",
+            "git-config",
+            "--offline",
+        ],
+    )
+    .await?;
+    assert!(!output.status.success());
+    assert_eq!(socket.state.logins_asked.load(Ordering::SeqCst), 0);
+    assert!(socket.state.secret.lock().unwrap().is_none());
+    // A valid login for an npub only the socket can sign for still logs in,
+    // once the checks pass.
+    let npub = socket.state.keys.public_key().to_bech32()?;
+    run_ok(&repo, &["account", "login", &npub, "--local", "--offline"]).await?;
+    assert_eq!(socket.state.logins_asked.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        repo.config("nostr.signer").await?.as_deref(),
+        Some(npub.as_str())
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn skill_status_never_asks_the_signer_to_log_in() -> Result<()> {
+    let (_harness, repo, socket) = fixture().await?;
+    let npub = socket.state.keys.public_key().to_bech32()?;
+    let output = run(&repo, &["--signer", &npub, "skill", "status", "--json"]).await?;
+    success(&output);
+    assert_eq!(socket.state.logins_asked.load(Ordering::SeqCst), 0);
+    Ok(())
+}

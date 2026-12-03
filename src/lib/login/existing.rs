@@ -29,7 +29,7 @@ use crate::{
     },
     output_mode::TransientLine,
     remote_signer::NostrConnect,
-    signer_socket::{self, SocketProbe, SocketSigner},
+    signer_socket::{self, SocketLogin, SocketLoginNeeded, SocketProbe, SocketSigner},
 };
 
 #[derive(Debug)]
@@ -83,8 +83,16 @@ pub async fn load_existing_login(
 ) -> Result<(Arc<crate::NgitSigner>, UserRef, SignerInfoSource)> {
     // A socket signer has no default account, so there is no fallback to one:
     // without a selected login, ngit isn't logged in.
-    let (info, mut source, alias) =
-        get_signer_info(git_repo, signer_info, password, source).await?;
+    // Only a command loading its signer may log in to the socket, for an
+    // npub selected on its command line.
+    let (info, mut source, alias) = get_signer_info_with_probe(
+        git_repo,
+        signer_info,
+        password,
+        source,
+        &mut SocketProbe::signing(),
+    )
+    .await?;
     let (signer, public_key) = get_signer(&info, prompt_for_password).await?;
     if matches!(info, SignerInfo::Socket { .. }) {
         source = SignerInfoSource::SignerSocket;
@@ -781,10 +789,14 @@ pub async fn resolve_selection_with_probe(
                 signer_info
             } else if let Some(path) = socket_for_login
                 .clone()
-                .filter(|_| allow_profile_name && !probe.is_inventory())
+                .filter(|_| allow_profile_name && probe.login() != SocketLogin::Never)
             {
                 // Explicitly asked for, so log in; the user must pick this npub.
-                socket_login(path, Some(PublicKey::parse(&target.npub)?)).await?
+                let account = PublicKey::parse(&target.npub)?;
+                if probe.login() == SocketLogin::Deferred {
+                    return Err(SocketLoginNeeded { path, account }.into());
+                }
+                socket_login(path, Some(account)).await?
             } else if socket_for_login.is_some() {
                 bail!(
                     "selected signer {} is not available in the OS credential store, credentials.json, or git config, and {}",

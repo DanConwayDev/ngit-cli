@@ -101,11 +101,42 @@ pub fn canonical_path(path: &std::path::Path) -> PathBuf {
 
 /// Live signing uses the transport's normal deadlines. Inventory shares a
 /// bounded snapshot, including failures, for the lifetime of one command.
-/// Probes only `ping`, so they never ask the user anything.
+/// Probes only `ping`, so they never ask the user anything; only a probe
+/// made with [`SocketProbe::signing`] or [`SocketProbe::deferred_login`]
+/// lets selection log in.
 #[derive(Default)]
 pub struct SocketProbe {
     snapshot: Option<ProbeSnapshot>,
+    login: SocketLogin,
 }
+
+/// Whether selecting an npub that nothing can sign for yet may log in to the
+/// socket.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SocketLogin {
+    #[default]
+    Never,
+    /// Log in during selection, as a command about to sign.
+    Now,
+    /// Fail with [`SocketLoginNeeded`], so the caller can finish its own
+    /// checks before asking the signer.
+    Deferred,
+}
+
+/// Selection needs a socket login that the caller deferred.
+#[derive(Debug)]
+pub struct SocketLoginNeeded {
+    pub path: PathBuf,
+    pub account: PublicKey,
+}
+
+impl std::fmt::Display for SocketLoginNeeded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} needs a login to the local signer", self.account)
+    }
+}
+
+impl std::error::Error for SocketLoginNeeded {}
 
 type ProbeResult = Result<(), (bool, String)>;
 
@@ -121,6 +152,32 @@ impl SocketProbe {
                 remaining: Duration::from_secs(2),
                 accounts: std::collections::HashMap::new(),
             }),
+            login: SocketLogin::Never,
+        }
+    }
+
+    /// For a command about to sign: an explicitly selected npub that nothing
+    /// can sign for yet logs in to the socket.
+    pub fn signing() -> Self {
+        Self {
+            snapshot: None,
+            login: SocketLogin::Now,
+        }
+    }
+
+    /// For `account login`, which logs in only after its own checks.
+    pub fn deferred_login() -> Self {
+        Self {
+            snapshot: None,
+            login: SocketLogin::Deferred,
+        }
+    }
+
+    pub fn login(&self) -> SocketLogin {
+        if self.snapshot.is_some() {
+            SocketLogin::Never
+        } else {
+            self.login
         }
     }
 

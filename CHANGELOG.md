@@ -22,8 +22,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a login, ngit no longer signs as the signer's active account. ngit keeps
   the client secret a signer gives it in a user-only file, checks saved
   socket logins without prompting, and logs out of an account in the signer
-  when its last selection here is removed. `--signer <npub>` asks the signer
-  to log in when neither it nor stored credentials have the account. ngit
+  when its last selection here is removed. `--signer <npub>` and `account
+  login <npub>` ask the signer to log in when neither it nor stored
+  credentials have the account; status and inventory lookups never do. ngit
   also finds the socket at `$NOSTR_SIGNER_SOCKET`. Signers on the earlier
   draft need updating, and existing socket logins need logging in again.
 

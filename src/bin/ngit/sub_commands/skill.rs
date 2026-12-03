@@ -8,7 +8,7 @@ use ngit::{
     git::{Repo, RepoActions},
     login::{
         SignerInfo,
-        existing::{command_signer_public_key, resolve_selection},
+        existing::{command_signer_public_key, resolve_selection_with_probe},
         get_likely_logged_in_user,
     },
 };
@@ -522,8 +522,15 @@ async fn resolve_account(
 ) -> Result<Option<nostr::prelude::PublicKey>> {
     if let Some(signer_info) = auth.info {
         if let SignerInfo::Selection { selector } = signer_info {
-            let selected =
-                resolve_selection(&Some(&context.repo), selector, auth.password, true).await?;
+            // Like account inventory: bounded, and never asks to log in.
+            let selected = resolve_selection_with_probe(
+                &Some(&context.repo),
+                selector,
+                auth.password,
+                true,
+                &mut ngit::signer_socket::SocketProbe::inventory(),
+            )
+            .await?;
             return nostr::prelude::PublicKey::parse(&selected.npub)
                 .context("selected signer has an invalid npub")
                 .map(Some);
