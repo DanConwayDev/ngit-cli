@@ -58,6 +58,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Update the HTTP/2 transport to honor sensitive-header marking when a
+  header value already appears in the compression table.
+
 - Global login and logout edit the file that holds the active login when both
   user Git configs exist. A new selection follows Git’s global write path.
   If another global login would mask a direct replacement or its npub, ngit explains
