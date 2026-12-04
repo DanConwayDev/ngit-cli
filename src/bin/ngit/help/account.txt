@@ -68,7 +68,7 @@ Local signer socket (NIP-5F):
 
   Signers may end a login (it expired, or you revoked it). ngit then fails
   with a message to log in again and keeps your saved selection; whoami
-  checks every saved socket login without asking the signer anything.
+  checks saved socket logins with a ping that requires no user approval.
 
   Logout removes the selection or profile and logs ngit out of that account
   in the scope's signer, unless another saved selection here still uses it

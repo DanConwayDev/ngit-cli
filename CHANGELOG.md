@@ -21,13 +21,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   signer asks you to pick an account and ngit saves it as the login. Without
   a login, ngit no longer signs as the signer's active account. ngit keeps
   the client secret a signer gives it in a user-only file, checks saved
-  socket logins without prompting, and logs out of an account in the signer
+  socket logins with a non-interactive ping and requires a valid pong before
+  using them. It logs out of an account in the signer
   when its last selection here is removed, warning when the signer is
   unreachable or does not confirm revocation. A locked signer stops ordinary
   logout of a bare npub before ngit deletes a stored credential.
   Global login, account reactivation, and logout use the global socket even
   inside a repository with its own socket. Socket discovery honors both user
   Git config files and system settings before the environment fallback.
+  Named socket login reports unreadable profile data before requesting access.
   A removed profile's old Git alias no longer keeps its socket grant alive.
   `--signer <npub>` and `account login <npub>` ask the signer to log in when
   neither it nor stored credentials have the account; status and inventory

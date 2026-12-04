@@ -515,6 +515,16 @@ impl Channel {
         })
     }
 
+    async fn ping(&self, account: Option<PublicKey>) -> Result<()> {
+        let params = account
+            .map(|account| vec![json!(account.to_hex())])
+            .unwrap_or_default();
+        match self.call("ping", params).await? {
+            Value::String(pong) if pong == "pong" => Ok(()),
+            _ => bail!("the signer answered ping with something other than \"pong\""),
+        }
+    }
+
     async fn signer_name(&self) -> Option<String> {
         self.connection
             .lock()
@@ -614,7 +624,7 @@ impl SocketSigner {
     pub async fn connect(path: PathBuf, account: PublicKey) -> Result<Self> {
         let channel = Channel::open(path).await?;
         channel
-            .call("ping", vec![json!(account.to_hex())])
+            .ping(Some(account))
             .await
             .map_err(|error| with_login_guidance(error, &account))?;
         Ok(Self { channel, account })
@@ -733,13 +743,7 @@ impl SocketSigner {
 #[cfg(unix)]
 pub async fn ping(path: PathBuf, account: Option<PublicKey>) -> Result<()> {
     let channel = Channel::open(path).await?;
-    let params = account
-        .map(|account| vec![json!(account.to_hex())])
-        .unwrap_or_default();
-    match channel.call("ping", params).await? {
-        Value::String(pong) if pong == "pong" => Ok(()),
-        _ => bail!("the signer answered ping with something other than \"pong\""),
-    }
+    channel.ping(account).await
 }
 
 /// Log ngit out of `account` in the signer. Never asks the user, and succeeds
@@ -866,6 +870,7 @@ mod tests {
         logins: StdMutex<HashSet<String>>,
         /// The secret each hello presented, in order.
         hellos: StdMutex<Vec<Option<String>>>,
+        pong: StdMutex<Value>,
         /// Every request's method and params.
         requests: StdMutex<Vec<(String, Vec<Value>)>>,
     }
@@ -904,9 +909,8 @@ mod tests {
                     response
                 }
                 "ping" => match account {
-                    None => json!({"result": "pong", "error": null}),
-                    Some(account) if logged_in(account) => json!({"result": "pong", "error": null}),
-                    Some(_) => error(4),
+                    Some(account) if !logged_in(account) => error(4),
+                    _ => json!({"result": *self.pong.lock().unwrap(), "error": null}),
                 },
                 "disconnect" => {
                     if recognized {
@@ -952,6 +956,7 @@ mod tests {
         let signer = Arc::new(Signer {
             keys,
             pick: StdMutex::new(0),
+            pong: StdMutex::new(json!("pong")),
             secrets: StdMutex::new(Vec::new()),
             logins: StdMutex::new(HashSet::new()),
             hellos: StdMutex::new(Vec::new()),
@@ -1124,6 +1129,19 @@ mod tests {
         assert_eq!(method, "sign_event");
         assert_eq!(params[1], json!(keys.public_key().to_hex()));
         assert!(params[0].get("pubkey").is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn malformed_ping_cannot_confirm_a_saved_login() -> Result<()> {
+        let keys = Keys::generate();
+        let account = keys.public_key();
+        let (dir, path, signer) = serve(vec![keys]).await;
+        isolate_secrets(&dir);
+        SocketSigner::login(path.clone(), Some(account)).await?;
+        *signer.pong.lock().unwrap() = json!(false);
+        assert!(SocketSigner::connect(path.clone(), account).await.is_err());
+        assert!(ping(path, Some(account)).await.is_err());
         Ok(())
     }
 

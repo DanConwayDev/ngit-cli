@@ -1085,6 +1085,29 @@ async fn sockets_with_the_same_relative_path_keep_separate_secrets() -> Result<(
 }
 
 #[tokio::test]
+async fn a_broken_profile_store_is_reported_before_requesting_a_socket_grant() -> Result<()> {
+    let (_harness, repo, socket) = fixture().await?;
+    std::fs::write(repo.dir().join("credentials.json"), b"{")?;
+    let result = run(
+        &repo,
+        &[
+            "account",
+            "login",
+            "--socket",
+            "--local",
+            "--profile",
+            "work",
+            "--offline",
+        ],
+    )
+    .await?;
+    assert!(!result.status.success());
+    assert_eq!(socket.state.logins_asked.load(Ordering::SeqCst), 0);
+    assert!(repo.config("nostr.signer").await?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
 async fn an_invalid_socket_login_sends_no_login_request() -> Result<()> {
     let (_harness, repo, socket) = fixture().await?;
     let output = run(

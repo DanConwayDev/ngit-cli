@@ -8,8 +8,8 @@ use ngit::{
     login::{
         SignerInfo, SignerInfoSource, credential_store,
         existing::{
-            configured_alias_names, load_existing_login, prepare_login_selection,
-            resolve_selector_npub, selected_alias, socket_login,
+            configured_alias_names, load_existing_login, prepare_login_selection, selected_alias,
+            socket_login, socket_profile_login_account,
         },
     },
 };
@@ -229,9 +229,7 @@ pub async fn launch(command_args: &SubCommandArgs, signer: SignerParams<'_>) -> 
         let mut account = requested_account;
         if account.is_none() {
             if let Some(alias) = login_alias {
-                if let Ok(target) = resolve_selector_npub(&git_repo.as_ref(), alias) {
-                    account = Some(PublicKey::parse(&target.npub)?);
-                }
+                account = socket_profile_login_account(&git_repo.as_ref(), alias)?;
             }
         }
         validated_npub = account.map(|account| account.to_bech32()).transpose()?;

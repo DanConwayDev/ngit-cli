@@ -1419,6 +1419,40 @@ pub fn resolve_selector_npub(git_repo: &Option<&Repo>, selector: &str) -> Result
     )
 }
 
+/// An existing profile pins the account offered to socket login. A new or
+/// deliberately forgotten name can be bound after the user picks an account.
+pub fn socket_profile_login_account(
+    git_repo: &Option<&Repo>,
+    alias: &str,
+) -> Result<Option<PublicKey>> {
+    let npub = match resolve_selector_npub(git_repo, alias) {
+        Ok(target) => Some(target.npub),
+        Err(error)
+            if error.is::<SignerAliasNotFound>()
+                || error.is::<credential_store::ForgottenProfile>() =>
+        {
+            None
+        }
+        Err(error)
+            if matches!(
+                error.downcast_ref::<credential_store::LookupError>(),
+                Some(credential_store::LookupError::Unavailable(_))
+            ) =>
+        {
+            // A missing session keyring permits file fallback. Read the same
+            // public index used to guard alias writes before asking the signer.
+            credential_store::inventory()?
+                .aliases
+                .remove(&credential_store::normalize_alias(alias)?)
+        }
+        Err(error) => return Err(error),
+    };
+    npub.as_deref()
+        .map(PublicKey::parse)
+        .transpose()
+        .context("socket profile has an invalid npub")
+}
+
 fn matching_nsec_config(
     git_repo: &Option<&Repo>,
     scope: ConfigScope,
