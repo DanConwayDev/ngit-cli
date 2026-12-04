@@ -92,14 +92,14 @@ class ArchiveTests(unittest.TestCase):
         return header + b"".join(slices)
 
     def test_crypto_only_universal_pair(self):
-        self.check_archive(self.universal([b"3.5.9", b"3.5.9"]))
+        self.check_archive(self.universal([b"3.5.10", b"3.5.10"]))
 
     def test_one_fixed_slice_cannot_hide_stale_slice(self):
         with self.assertRaises(ValueError):
-            self.check_archive(self.universal([b"3.5.9", b"3.6.3"]))
+            self.check_archive(self.universal([b"3.5.10", b"3.6.3"]))
 
     def test_fixed_pair(self):
-        self.check_archive(b"binary\x00OpenSSL 3.5.9 29 Sep 2026\x00")
+        self.check_archive(b"binary\x00OpenSSL 3.5.10 1 Dec 2026\x00")
 
     def test_vulnerable_ngit_rejected(self):
         with self.assertRaises(ValueError):
@@ -107,7 +107,7 @@ class ArchiveTests(unittest.TestCase):
 
     def test_mixed_versions_rejected(self):
         with self.assertRaises(ValueError):
-            self.check_archive(b"OpenSSL 3.5.9\x00OpenSSL 3.6.3\x00")
+            self.check_archive(b"OpenSSL 3.5.10\x00OpenSSL 3.6.3\x00")
 
     def test_dynamic_or_missing_ssl_rejected(self):
         with self.assertRaises(ValueError):
@@ -115,11 +115,11 @@ class ArchiveTests(unittest.TestCase):
 
     def test_stale_helper_rejected(self):
         with self.assertRaises(ValueError):
-            self.check_archive(b"OpenSSL 3.5.9", b"OpenSSL 3.6.3")
+            self.check_archive(b"OpenSSL 3.5.10", b"OpenSSL 3.6.3")
 
     def test_missing_helper_rejected(self):
         with self.assertRaises(ValueError):
-            self.check_archive(b"OpenSSL 3.5.9", include_helper=False)
+            self.check_archive(b"OpenSSL 3.5.10", include_helper=False)
 
 
 if __name__ == "__main__":

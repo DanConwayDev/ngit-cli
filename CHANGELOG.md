@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- Build downloadable Unix archives with OpenSSL 3.5.10 LTS, which includes
+  upstream security fixes from the November and December advisories.
+
 - Update the locked URL parser to 2.5.9 for the upstream stack overflow
   in origin calculation (RUSTSEC-2026-0592).
 
