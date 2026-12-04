@@ -1657,6 +1657,20 @@ pub fn open_global_config() -> Result<git2::Config> {
     }
 }
 
+/// Pick Git's preferred user file for a new login or a global signer alias.
+pub(crate) fn global_account_write_config() -> Result<git2::Config> {
+    if let Some(path) = global_config_override() {
+        return open_config_file(&path);
+    }
+    // Git writes ~/.gitconfig when both user files exist. libgit2's
+    // open_global prefers XDG, so use it only when ~/.gitconfig is absent.
+    match git2::Config::find_global() {
+        Ok(path) => open_config_file(&path),
+        Err(error) if error.code() == git2::ErrorCode::NotFound => open_global_config(),
+        Err(error) => Err(error).context("failed to locate global git config"),
+    }
+}
+
 /// Open Git's user config scopes in read precedence order.
 ///
 /// A repository-owned config evaluates path-sensitive conditional includes.

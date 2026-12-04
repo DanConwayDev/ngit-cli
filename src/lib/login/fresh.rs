@@ -21,7 +21,7 @@ use qrcode::QrCode;
 use tokio::{signal, sync::Mutex};
 
 use super::{
-    SignerInfo, SignerInfoSource, credential_store,
+    LoginConfig, SignerInfo, SignerInfoSource, credential_store,
     existing::load_existing_login,
     key_encryption::decrypt_key,
     print_logged_in_as,
@@ -38,7 +38,7 @@ use crate::{
         show_multi_input_prompt_success,
     },
     client::{Connect, send_events},
-    git::{Repo, RepoActions, remove_git_config_item, save_git_config_item},
+    git::{Repo, RepoActions},
     remote_signer::NostrConnect,
 };
 
@@ -122,11 +122,12 @@ pub async fn fresh_login_or_signup(
     let npub = public_key.to_bech32()?;
     if let SignerInfo::Bunker {
         npub: signer_npub, ..
+    }
+    | SignerInfo::Nsec {
+        npub: signer_npub, ..
     } = &mut signer_info
     {
-        if signer_npub.is_none() {
-            *signer_npub = Some(npub.clone());
-        }
+        *signer_npub = Some(npub.clone());
     }
     if let Some(alias) = alias {
         crate::login::credential_store::ensure_alias_available(alias, &npub)?;
@@ -186,6 +187,7 @@ pub async fn fresh_login_or_signup(
             &signer_info,
             target != LoginTarget::Local,
             alias,
+            selected_by.is_some(),
             &mut receipts,
         )
         .await?;
@@ -324,6 +326,7 @@ async fn login_with_connect_uri(
             &signer_info,
             target != LoginTarget::Local,
             alias,
+            false,
             &mut receipts,
         )
         .await?
@@ -1067,21 +1070,30 @@ async fn save_to_git_config(
     signer_info: &SignerInfo,
     global: bool,
     alias: Option<&str>,
+    selected_by_name_or_npub: bool,
     receipts: &mut CredentialStorageReceipts,
 ) -> Result<SignerInfoSource> {
-    let signer_info = protect_secrets(git_repo, signer_info, alias, receipts)?;
-    let signer_info = &signer_info;
     let global = if std::env::var("NGITTEST").is_ok() {
         false
     } else {
         global
     };
+    let pending_selector = alias.is_some() || selected_by_name_or_npub;
+    let direct_global = global && !pending_selector;
+    if direct_global && matches!(signer_info, SignerInfo::Nsec { .. }) {
+        LoginConfig::check_direct_replacement(signer_info)?;
+    }
+    let signer_info = protect_secrets(git_repo, signer_info, alias, receipts)?;
+    let signer_info = &signer_info;
+    if direct_global && matches!(signer_info, SignerInfo::Bunker { .. }) {
+        LoginConfig::check_direct_replacement(signer_info)?;
+    }
     let err_msg = format!(
         "failed to configure the signer in {} Git config",
         if global { "global" } else { "local" }
     );
-    if let Err(error) =
-        persist_protected_signer(git_repo, signer_info, global).context(err_msg.clone())
+    if let Err(error) = persist_protected_signer(git_repo, signer_info, global, pending_selector)
+        .context(err_msg.clone())
     {
         // Check if this is a read-only file system error
         let is_readonly_error = error
@@ -1189,7 +1201,7 @@ async fn save_to_git_config(
                         }
                     }
                     1 => {
-                        persist_protected_signer(git_repo, signer_info, false)
+                        persist_protected_signer(git_repo, signer_info, false, pending_selector)
                             .context("failed to configure the signer in local Git config")?;
                         return Ok(SignerInfoSource::GitLocal);
                     }
@@ -1344,17 +1356,25 @@ fn save_signer_alias_into(
     } else {
         bail!("cannot save a local signer alias without a git repository");
     };
-    save_git_config_item(scope, &format!("nostr.signer-alias.{alias}"), &npub)?;
-    save_git_config_item(scope, "nostr.signer", &alias)?;
-    save_git_config_item(scope, "nostr.npub", &npub)?;
+    let mut login = LoginConfig::for_write(*scope)?;
+    let alias_key = format!("nostr.signer-alias.{alias}");
+    if global {
+        crate::git::global_account_write_config()?
+            .set_str(&alias_key, &npub)
+            .with_context(|| format!("failed to save {alias_key}"))?;
+    } else {
+        login.set(&alias_key, &npub)?;
+    }
+    login.set("nostr.signer", &alias)?;
+    login.set("nostr.npub", &npub)?;
     if credential_backed {
         // The alias is now the complete selector for credential-store-backed
         // signers. Keeping a redundant credential pointer here obscures that
         // model and makes mounted repositories appear to carry login material
         // that is actually held by the machine's credential store.
-        remove_git_config_item(scope, "nostr.nsec")?;
-        remove_git_config_item(scope, "nostr.bunker-uri")?;
-        remove_git_config_item(scope, "nostr.bunker-app-key")?;
+        login.remove("nostr.nsec")?;
+        login.remove("nostr.bunker-uri")?;
+        login.remove("nostr.bunker-app-key")?;
     }
     credential_store::reactivate_profile(&alias)?;
     Ok(())
@@ -1466,12 +1486,13 @@ fn save_signer_selection(
     } else {
         bail!("cannot save a local signer selection without a git repository");
     };
-    save_git_config_item(scope, "nostr.signer", selector)?;
-    save_git_config_item(scope, "nostr.npub", npub)?;
+    let mut login = LoginConfig::for_write(*scope)?;
+    login.set("nostr.signer", selector)?;
+    login.set("nostr.npub", npub)?;
     if credential_backed {
-        remove_git_config_item(scope, "nostr.nsec")?;
-        remove_git_config_item(scope, "nostr.bunker-uri")?;
-        remove_git_config_item(scope, "nostr.bunker-app-key")?;
+        login.remove("nostr.nsec")?;
+        login.remove("nostr.bunker-uri")?;
+        login.remove("nostr.bunker-app-key")?;
     }
     Ok(())
 }
@@ -1638,6 +1659,7 @@ fn silently_save_to_git_config(
     git_repo: &Option<&Repo>,
     signer_info: &SignerInfo,
     global: bool,
+    pending_selector: bool,
 ) -> Result<()> {
     let git_repo = if global {
         &None
@@ -1647,6 +1669,7 @@ fn silently_save_to_git_config(
         git_repo
     };
 
+    let mut login = LoginConfig::for_write(*git_repo)?;
     let npub_to_save;
     match signer_info {
         SignerInfo::Socket { .. } => bail!("socket selection must be saved without credentials"),
@@ -1657,10 +1680,12 @@ fn silently_save_to_git_config(
             ..
         } => {
             npub_to_save = npub.as_deref();
-            save_git_config_item(git_repo, "nostr.nsec", nsec)?;
-            remove_git_config_item(git_repo, "nostr.bunker-uri")?;
-            remove_git_config_item(git_repo, "nostr.bunker-app-key")?;
-            remove_git_config_item(git_repo, "nostr.signer")?;
+            login.set("nostr.nsec", nsec)?;
+            login.remove("nostr.bunker-uri")?;
+            login.remove("nostr.bunker-app-key")?;
+            if !pending_selector {
+                login.remove("nostr.signer")?;
+            }
         }
         SignerInfo::Bunker {
             bunker_uri,
@@ -1669,10 +1694,12 @@ fn silently_save_to_git_config(
             ..
         } => {
             npub_to_save = npub.as_deref();
-            save_git_config_item(git_repo, "nostr.bunker-uri", bunker_uri)?;
-            save_git_config_item(git_repo, "nostr.bunker-app-key", bunker_app_key)?;
-            remove_git_config_item(git_repo, "nostr.nsec")?;
-            remove_git_config_item(git_repo, "nostr.signer")?;
+            login.set("nostr.bunker-uri", bunker_uri)?;
+            login.set("nostr.bunker-app-key", bunker_app_key)?;
+            login.remove("nostr.nsec")?;
+            if !pending_selector {
+                login.remove("nostr.signer")?;
+            }
         }
         SignerInfo::Selection { selector } => {
             // Selection persistence needs both the selector and its resolved
@@ -1685,9 +1712,9 @@ fn silently_save_to_git_config(
         }
     }
     if let Some(npub) = npub_to_save {
-        save_git_config_item(git_repo, "nostr.npub", npub)?;
+        login.set("nostr.npub", npub)?;
     } else {
-        remove_git_config_item(git_repo, "nostr.npub")?;
+        login.remove("nostr.npub")?;
     }
     Ok(())
 }
@@ -1699,6 +1726,7 @@ fn persist_protected_signer(
     git_repo: &Option<&Repo>,
     signer_info: &SignerInfo,
     global: bool,
+    pending_selector: bool,
 ) -> Result<()> {
     if let SignerInfo::Selection { selector } = signer_info {
         let npub = PublicKey::parse(selector)
@@ -1706,7 +1734,7 @@ fn persist_protected_signer(
             .to_bech32()?;
         return save_signer_selection(git_repo, &npub, &npub, global);
     }
-    silently_save_to_git_config(git_repo, signer_info, global)
+    silently_save_to_git_config(git_repo, signer_info, global, pending_selector)
 }
 
 /// Non-interactive signup function for creating a new account
@@ -1744,10 +1772,13 @@ pub async fn signup_non_interactive(
     // Store the secret and configure the selected Git-config scope.
     let git_repo = Repo::discover().ok();
     let mut receipts = CredentialStorageReceipts::default();
+    if !save_local {
+        LoginConfig::check_direct_replacement(&signer_info)?;
+    }
     let config_signer_info =
         protect_secrets(&git_repo.as_ref(), &signer_info, None, &mut receipts)?;
     if let Err(error) =
-        silently_save_to_git_config(&git_repo.as_ref(), &config_signer_info, !save_local)
+        silently_save_to_git_config(&git_repo.as_ref(), &config_signer_info, !save_local, false)
     {
         let is_readonly = error
             .chain()
@@ -2099,7 +2130,7 @@ mod selection_persistence_tests {
             selector: "dcagent".to_string(),
         };
 
-        let error = silently_save_to_git_config(&Some(&repo), &selection, false)
+        let error = silently_save_to_git_config(&Some(&repo), &selection, false, false)
             .expect_err("an unresolved alias must not be written as an npub");
 
         assert!(error.to_string().contains("unresolved signer selection"));

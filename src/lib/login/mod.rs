@@ -1,6 +1,6 @@
 use std::{path::Path, sync::Arc};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use fresh::{LoginTarget, fresh_login_or_signup};
 use nostr::prelude::{PublicKey, Timestamp, ToBech32};
 
@@ -238,6 +238,149 @@ pub fn get_curent_user(git_repo: &Repo) -> Result<Option<PublicKey>> {
             None
         },
     )
+}
+
+/// User Git files can hold separate logins. Keep the active file open for the
+/// whole edit so clearing one selection cannot also erase the one it reveals.
+pub struct LoginConfig<'a> {
+    pub repo: Option<&'a Repo>,
+    config: git2::Config,
+}
+
+impl<'a> LoginConfig<'a> {
+    pub fn find(repo: Option<&'a Repo>) -> Result<Option<Self>> {
+        if let Some(repo) = repo {
+            let config = repo
+                .git_repo
+                .config()?
+                .open_level(git2::ConfigLevel::Local)?;
+            Self::select(Some(repo), vec![config])
+        } else {
+            Self::global_in(&None)
+        }
+    }
+
+    fn global_in(context: &Option<&Repo>) -> Result<Option<Self>> {
+        Self::select(None, crate::git::open_global_configs_for_repo(context)?)
+    }
+
+    // The selected backend is the first key present, then the first user file
+    // defining that key. Keep that order when predicting a replacement.
+    const KEYS: [&'static str; 5] = [
+        "nostr.signer",
+        "nostr.nsec",
+        "nostr.bunker-uri",
+        "nostr.bunker-app-key",
+        "nostr.npub",
+    ];
+
+    fn rank(config: &git2::Config) -> Result<Option<usize>> {
+        for (rank, key) in Self::KEYS.iter().enumerate() {
+            match config.get_entry(key) {
+                Ok(_) => return Ok(Some(rank)),
+                Err(error) if error.code() == git2::ErrorCode::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(None)
+    }
+
+    fn select(repo: Option<&'a Repo>, configs: Vec<git2::Config>) -> Result<Option<Self>> {
+        let mut best = None;
+        for config in configs {
+            if let Some(rank) = Self::rank(&config)? {
+                if best.as_ref().is_none_or(|(current, _)| rank < *current) {
+                    best = Some((rank, config));
+                }
+            }
+        }
+        Ok(best.map(|(_, config)| Self { repo, config }))
+    }
+
+    fn check_direct_replacement(signer: &SignerInfo) -> Result<()> {
+        let (new_rank, npub, app_key) = match signer {
+            SignerInfo::Nsec { npub, .. } => (1, npub.as_deref(), None),
+            SignerInfo::Bunker {
+                npub,
+                bunker_app_key,
+                ..
+            } => (2, npub.as_deref(), Some(bunker_app_key.as_str())),
+            _ => return Ok(()),
+        };
+        let configs = crate::git::open_global_configs_for_repo(&None)?;
+        if let [home, xdg] = configs.as_slice() {
+            if let (Some(home_rank), Some(xdg_rank)) = (Self::rank(home)?, Self::rank(xdg)?) {
+                // HOME wins ties. Only its current winner will be edited.
+                let shadowed = if home_rank <= xdg_rank {
+                    xdg_rank < new_rank
+                } else {
+                    // Even when XDG supplies the key or URI, Git reads each
+                    // companion field independently and prefers HOME.
+                    let home_npub = Self::file_value(home, "nostr.npub")?;
+                    let home_app_key = Self::file_value(home, "nostr.bunker-app-key")?;
+                    home_rank <= new_rank
+                        || home_npub
+                            .as_deref()
+                            .is_some_and(|value| Some(value) != npub)
+                        || app_key
+                            .zip(home_app_key.as_deref())
+                            .is_some_and(|(new, old)| new != old)
+                };
+                anyhow::ensure!(
+                    !shadowed,
+                    "another login in your user Git config would take precedence over this account. Use --profile NAME to select it explicitly or consolidate the login settings in ~/.gitconfig and the XDG Git config"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn for_write(repo: Option<&'a Repo>) -> Result<Self> {
+        if let Some(repo) = repo {
+            let config = repo
+                .git_repo
+                .config()?
+                .open_level(git2::ConfigLevel::Local)?;
+            return Ok(Self {
+                repo: Some(repo),
+                config,
+            });
+        }
+        match Self::global_in(&None)? {
+            Some(existing) => Ok(existing),
+            None => Ok(Self {
+                repo: None,
+                config: crate::git::global_account_write_config()?,
+            }),
+        }
+    }
+
+    fn set(&mut self, key: &str, value: &str) -> Result<()> {
+        self.config
+            .set_str(key, value)
+            .with_context(|| format!("failed to save {key}"))
+    }
+
+    pub fn remove(&mut self, key: &str) -> Result<()> {
+        if self.value(key)?.is_some() {
+            self.config
+                .remove(key)
+                .with_context(|| format!("failed to clear {key}"))?;
+        }
+        Ok(())
+    }
+
+    pub fn value(&self, key: &str) -> Result<Option<String>> {
+        Self::file_value(&self.config, key)
+    }
+
+    fn file_value(config: &git2::Config, key: &str) -> Result<Option<String>> {
+        match config.get_string(key) {
+            Ok(value) => Ok(Some(value)),
+            Err(error) if error.code() == git2::ErrorCode::NotFound => Ok(None),
+            Err(error) => Err(error).with_context(|| format!("failed to read {key}")),
+        }
+    }
 }
 
 #[cfg(test)]

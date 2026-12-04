@@ -2,9 +2,9 @@ use std::{collections::BTreeSet, path::PathBuf};
 
 use anyhow::{Context, Result, bail};
 use ngit::{
-    git::{get_git_config_item, get_git_config_item_system, remove_git_config_item},
+    git::get_git_config_item_system,
     login::{
-        SignerInfo, credential_store,
+        LoginConfig, SignerInfo, credential_store,
         existing::{resolve_selection, resolve_selector_npub, socket_account_references},
         user,
     },
@@ -104,12 +104,12 @@ pub async fn launch(args: &SubCommandArgs, signer: SignerParams<'_>) -> Result<(
     // Socket logins to end, each with the socket its scope signs through.
     let mut socket_accounts = Vec::new();
     for scope in scopes {
-        if !has_login_config(scope)? {
+        let Some(scope) = LoginConfig::find(scope)? else {
             continue;
-        }
-        let login = scope_login(scope).await;
+        };
+        let login = scope_login(&scope).await;
         if let Some(target) = &target {
-            let selected = get_git_config_item(&scope, "nostr.signer")?;
+            let selected = scope.value("nostr.signer")?;
             let matches = selected.as_deref() == selector
                 || login
                     .as_ref()
@@ -150,7 +150,7 @@ pub async fn launch(args: &SubCommandArgs, signer: SignerParams<'_>) -> Result<(
     if let Some(selector) = selector.filter(|_| !args.keep_credentials) {
         socket_accounts.extend(target_socket_account(target_scope, selector).await?);
     }
-    apply_logout(args, &selected_scopes, &entries)?;
+    apply_logout(args, &mut selected_scopes, &entries)?;
     if !args.keep_credentials {
         disconnect_socket_accounts(repo.as_ref(), socket_accounts).await?;
     }
@@ -264,26 +264,26 @@ pub(super) async fn list_saved_profiles() -> Result<()> {
 
 fn apply_logout(
     args: &SubCommandArgs,
-    selected_scopes: &[Option<&Repo>],
+    selected_scopes: &mut [LoginConfig<'_>],
     entries: &[String],
 ) -> Result<()> {
     let mut legacy_remote_entries = Vec::new();
     let mut identity_entries = Vec::new();
-    for scope in selected_scopes {
+    for scope in &*selected_scopes {
         if args.keep_credentials
-            && (get_git_config_item(scope, "nostr.bunker-uri")?.is_some()
-                || get_git_config_item(scope, "nostr.bunker-app-key")?.is_some())
+            && (scope.value("nostr.bunker-uri")?.is_some()
+                || scope.value("nostr.bunker-app-key")?.is_some())
         {
             bail!(
                 "cannot retain a remote signer connection stored in Git config automatically; nothing changed. Export the connection first, then omit --keep-credentials to remove its local configuration"
             );
         }
-        if let Some(value) = get_git_config_item(scope, "nostr.nsec")? {
+        if let Some(value) = scope.value("nostr.nsec")? {
             if credential_store::parse_pointer(&value).is_some() {
                 identity_entries.push(value);
             }
         }
-        if let Some(pointer) = get_git_config_item(scope, "nostr.bunker-app-key")? {
+        if let Some(pointer) = scope.value("nostr.bunker-app-key")? {
             if credential_store::parse_pointer(&pointer).is_some() {
                 legacy_remote_entries.push(pointer);
             }
@@ -311,12 +311,11 @@ fn apply_logout(
     }
     for scope in selected_scopes {
         for item in LOGIN_CONFIG_ITEMS {
-            remove_git_config_item(scope, item)
-                .with_context(|| format!("failed to clear login item {item}"))?;
+            scope.remove(item)?;
         }
         eprintln!(
             "removed {} login",
-            if scope.is_some() {
+            if scope.repo.is_some() {
                 "this repository-specific"
             } else {
                 "the default"
@@ -336,13 +335,13 @@ fn apply_logout(
     Ok(())
 }
 
-fn preserve_plaintext_keys(args: &SubCommandArgs, scopes: &[Option<&Repo>]) -> Result<()> {
+fn preserve_plaintext_keys(args: &SubCommandArgs, scopes: &[LoginConfig<'_>]) -> Result<()> {
     if args.forget {
         return Ok(());
     }
     let mut keys = Vec::new();
     for scope in scopes {
-        if let Some(value) = get_git_config_item(scope, "nostr.nsec")? {
+        if let Some(value) = scope.value("nostr.nsec")? {
             if credential_store::parse_pointer(&value).is_none() && !value.is_empty() {
                 if !args.keep_credentials {
                     bail!(
@@ -390,22 +389,22 @@ struct ScopeLogin {
     socket: Option<SocketAccount>,
 }
 
-async fn scope_login(scope: Option<&Repo>) -> Result<ScopeLogin> {
+async fn scope_login(scope: &LoginConfig<'_>) -> Result<ScopeLogin> {
     // The explicit selector is authoritative over leftover legacy fields.
-    if let Some(selector) = get_git_config_item(&scope, "nostr.signer")? {
-        let target = resolve_selector_npub(&scope, &selector)?;
+    if let Some(selector) = scope.value("nostr.signer")? {
+        let target = resolve_selector_npub(&scope.repo, &selector)?;
         if target.credential.as_deref() == Some(credential_store::SOCKET_BINDING) {
             return Ok(ScopeLogin {
-                entries: target_entries(scope, &selector, false).await?,
+                entries: target_entries(scope.repo, &selector, false).await?,
                 socket: Some(SocketAccount {
-                    socket: ngit::signer_socket::socket_location(&scope)?,
+                    socket: ngit::signer_socket::socket_location(&scope.repo)?,
                     account: PublicKey::parse(&target.npub)?,
                 }),
             });
         }
         if selector.starts_with("npub1") {
             let account = PublicKey::parse(&target.npub)?;
-            match socket_use(scope, account).await? {
+            match socket_use(scope.repo, account).await? {
                 // The socket signs, so the selection names no stored
                 // credential, and removing it never needs the credential
                 // store (which may be unreachable, as with no session bus).
@@ -421,7 +420,7 @@ async fn scope_login(scope: Option<&Repo>) -> Result<ScopeLogin> {
                 // As in signing, stored credentials sign without a socket.
                 SocketUse::Unreachable(socket) => {
                     return Ok(ScopeLogin {
-                        entries: target_entries(scope, &selector, false).await?,
+                        entries: target_entries(scope.repo, &selector, false).await?,
                         socket: Some(SocketAccount {
                             socket: Some(socket),
                             account,
@@ -432,14 +431,14 @@ async fn scope_login(scope: Option<&Repo>) -> Result<ScopeLogin> {
             }
         }
         return Ok(ScopeLogin {
-            entries: target_entries(scope, &selector, false).await?,
+            entries: target_entries(scope.repo, &selector, false).await?,
             socket: None,
         });
     }
     // Legacy direct pointers remain removable even when their record is bad.
     let mut pointers = Vec::new();
     for item in ["nostr.nsec", "nostr.bunker-app-key"] {
-        if let Some(value) = get_git_config_item(&scope, item)? {
+        if let Some(value) = scope.value(item)? {
             if credential_store::parse_pointer(&value).is_some() {
                 pointers.push(value);
             }
@@ -489,25 +488,16 @@ async fn socket_use(scope: Option<&Repo>, account: PublicKey) -> Result<SocketUs
     }
 }
 
-fn has_login_config(scope: Option<&Repo>) -> Result<bool> {
-    for item in LOGIN_CONFIG_ITEMS {
-        if get_git_config_item(&scope, item)?.is_some() {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
 fn report_remaining(repo: Option<&Repo>) -> Result<()> {
     if let Some(repo) = repo {
-        if has_login_config(Some(repo))? {
+        if LoginConfig::find(Some(repo))?.is_some() {
             eprintln!(
                 "this repository still has a repository-specific account selected; its availability is listed below"
             );
             return Ok(());
         }
     }
-    if has_login_config(None)? {
+    if LoginConfig::find(None)?.is_some() {
         eprintln!(
             "{}; its availability is listed below",
             if repo.is_some() {

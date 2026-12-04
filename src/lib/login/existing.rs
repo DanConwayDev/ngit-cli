@@ -1175,7 +1175,10 @@ fn resolve_signer_for_npub(
     // Every nsec source is considered before any bunker source. A matching
     // but unusable nsec profile fails instead of silently switching methods.
     for scope in selection_scopes(git_repo) {
-        let Some(nsec) = matching_nsec_config(git_repo, scope, expected_npub)? else {
+        let Some(nsec) = find_git_credential(git_repo, scope, "nostr.nsec", |value| {
+            matching_nsec_config(value, expected_npub)
+        })?
+        else {
             continue;
         };
         return Ok(Some(SignerInfo::Nsec {
@@ -1237,19 +1240,25 @@ fn resolve_signer_for_npub(
     // Legacy flat bunker fields remain readable, but a profile is only a
     // candidate when all of its fields come from the same scope.
     for scope in selection_scopes(git_repo) {
-        if config_value(git_repo, scope, "nostr.npub")?.as_deref() != Some(expected_npub) {
-            continue;
-        }
-        let Some(bunker_uri) = config_value(git_repo, scope, "nostr.bunker-uri")? else {
+        let Some((bunker_uri, app_key)) =
+            find_git_credential(git_repo, scope, "nostr.bunker-uri", |value| {
+                if value("nostr.npub")?.as_deref() != Some(expected_npub) {
+                    return Ok(None);
+                }
+                let Some(uri) = value("nostr.bunker-uri")? else {
+                    return Ok(None);
+                };
+                Ok(Some((uri, value("nostr.bunker-app-key")?)))
+            })?
+        else {
             continue;
         };
-        let app_key =
-            config_value(git_repo, scope, "nostr.bunker-app-key")?.with_context(|| {
-                format!(
-                    "{} git config has a matching bunker URI but no bunker app key",
-                    scope.label()
-                )
-            })?;
+        let app_key = app_key.with_context(|| {
+            format!(
+                "{} git config has a matching bunker URI but no bunker app key",
+                scope.label()
+            )
+        })?;
         return Ok(Some(SignerInfo::Bunker {
             bunker_uri,
             bunker_app_key: resolve_scope_secret(git_repo, scope, &app_key, false)?,
@@ -1453,15 +1462,44 @@ pub fn socket_profile_login_account(
         .context("socket profile has an invalid npub")
 }
 
-fn matching_nsec_config(
+/// An explicit account can have a complete credential in either user file.
+/// Prefer a matching record from one file. Keep the effective Git view as
+/// fallback for existing configurations that split fields between files.
+fn find_git_credential<T>(
     git_repo: &Option<&Repo>,
     scope: ConfigScope,
+    credential_key: &str,
+    find: impl Fn(&dyn Fn(&str) -> Result<Option<String>>) -> Result<Option<T>>,
+) -> Result<Option<T>> {
+    if matches!(scope, ConfigScope::Global) {
+        let files = open_global_configs_for_repo(git_repo)?;
+        if let [home, xdg] = files.as_slice() {
+            let npub = |config| super::LoginConfig::file_value(config, "nostr.npub");
+            let distinct_accounts =
+                matches!((npub(home)?, npub(xdg)?), (Some(a), Some(b)) if a != b);
+            if distinct_accounts
+                || (home.get_entry(credential_key).is_ok() && xdg.get_entry(credential_key).is_ok())
+            {
+                for file in &files {
+                    if let Some(found) = find(&|key| super::LoginConfig::file_value(file, key))? {
+                        return Ok(Some(found));
+                    }
+                }
+                return Ok(None);
+            }
+        }
+    }
+    find(&|key| config_value(git_repo, scope, key))
+}
+
+fn matching_nsec_config(
+    value: &dyn Fn(&str) -> Result<Option<String>>,
     expected_npub: &str,
 ) -> Result<Option<String>> {
-    let Some(nsec) = config_value(git_repo, scope, "nostr.nsec")? else {
+    let Some(nsec) = value("nostr.nsec")? else {
         return Ok(None);
     };
-    if config_value(git_repo, scope, "nostr.npub")?.as_deref() == Some(expected_npub)
+    if value("nostr.npub")?.as_deref() == Some(expected_npub)
         || credential_store::parse_pointer(&nsec) == Some(expected_npub)
     {
         return Ok(Some(nsec));

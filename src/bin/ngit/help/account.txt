@@ -126,4 +126,8 @@ Logging out and deleting keys:
   remote session. `logout --all` does not search other repositories or
   revoke remote signer permissions.
 
+  If ~/.gitconfig and the XDG Git config both define logins, a direct key or
+  bunker login can be hidden by the other file. Name the replacement with
+  --profile NAME, or consolidate your Git login settings in one file.
+
   Guide: https://ngit.dev/accounts

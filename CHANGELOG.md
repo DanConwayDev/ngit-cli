@@ -39,6 +39,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Global login and logout edit the file that holds the active login when both
+  user Git configs exist. A new selection follows Git’s global write path.
+  If another global login would mask a direct replacement or its npub, ngit explains
+  how to select the new account by profile before changing the login.
+  Direct key logins save their verified npub alongside the key or its pointer.
+  An explicitly selected account can use its matching Git credential from
+  either user file.
+
 - Cached repository info and offline release, application, and asset reads
   identify the selected account without contacting a signer or asking for a grant.
 - Keep Windows builds working with the revised Unix socket signer protocol.

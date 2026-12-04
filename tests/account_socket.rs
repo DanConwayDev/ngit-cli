@@ -877,6 +877,16 @@ async fn global_socket_login_reads_both_user_git_configs() -> Result<()> {
         "select the signer in ~/.gitconfig",
     )
     .await?;
+    repo.git_ok(
+        [
+            "config",
+            "--global",
+            "nostr.signer",
+            &socket.state.other.public_key().to_bech32()?,
+        ],
+        "select a previous global account",
+    )
+    .await?;
     let env = [
         ("NGITTEST", None),
         ("GIT_CONFIG_GLOBAL", None),
@@ -884,6 +894,22 @@ async fn global_socket_login_reads_both_user_git_configs() -> Result<()> {
     ];
     success(&run_with(&repo, &["account", "login", "--socket", "--offline"], &env).await?);
     assert!(socket.state.logged_in(&socket.state.keys.public_key()));
+    let output = run_with(&repo, &["account", "whoami", "--offline", "--json"], &env).await?;
+    success(&output);
+    let state: Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(state["socket"]["active"], true);
+    assert_eq!(
+        state["socket"]["npub"],
+        socket.state.keys.public_key().to_bech32()?
+    );
+    // A different credential in the lower-precedence file must survive logout.
+    let dormant = Keys::generate();
+    let mut lower = git2::Config::open(&xdg)?;
+    lower.set_str("nostr.nsec", &dormant.secret_key().to_bech32()?)?;
+    drop(lower);
+    success(&run_with(&repo, &["account", "logout", "--global"], &env).await?);
+    assert!(!socket.state.logged_in(&socket.state.keys.public_key()));
+    assert!(git2::Config::open(&xdg)?.get_entry("nostr.nsec").is_ok());
     Ok(())
 }
 

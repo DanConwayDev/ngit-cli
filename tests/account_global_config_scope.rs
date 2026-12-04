@@ -76,6 +76,312 @@ async fn global_login_writes_to_the_redirected_global_config_only() -> Result<()
 }
 
 #[tokio::test]
+async fn replacing_and_removing_an_xdg_login_uses_its_own_file() -> Result<()> {
+    let harness = Harness::builder(
+        env!("CARGO_BIN_EXE_ngit"),
+        env!("CARGO_BIN_EXE_git-remote-nostr"),
+    )
+    .build()
+    .await?;
+    let repo = harness.fresh_repo()?;
+    let home = harness.home().join(".gitconfig");
+    let xdg = harness.home().join(".config/git/config");
+    std::fs::create_dir_all(xdg.parent().unwrap())?;
+    std::fs::write(&home, "[user]\n name = test\n")?;
+    let previous = Keys::generate().public_key().to_bech32()?;
+    write_config(&xdg, "nostr.signer", &previous)?;
+    let next = Keys::generate();
+    let ngit = |args: &[&str]| {
+        let mut cmd = repo.ngit(args);
+        cmd.env_remove("NGITTEST").env_remove("GIT_CONFIG_GLOBAL");
+        cmd
+    };
+    let result = ngit(&[
+        "account",
+        "login",
+        "--offline",
+        "--nsec",
+        &next.secret_key().to_bech32()?,
+    ])
+    .output()
+    .await?;
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let active = ngit(&["account", "whoami", "--offline", "--json"])
+        .output()
+        .await?;
+    assert!(active.status.success());
+    let view: Value = serde_json::from_slice(&active.stdout)?;
+    let npub = next.public_key().to_bech32()?;
+    assert!(
+        view["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["npub"] == npub && a["active"] == true)
+    );
+    assert!(read_config(&home, "nostr.nsec")?.is_none());
+    assert!(read_config(&xdg, "nostr.nsec")?.is_some());
+    let result = ngit(&["account", "logout", "--global", "--forget"])
+        .output()
+        .await?;
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(read_config(&xdg, "nostr.nsec")?.is_none());
+    assert!(read_config(&xdg, "nostr.signer")?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn direct_key_login_keeps_its_verified_identity_with_its_key() -> Result<()> {
+    check_replacement_over_a_dormant_key(false).await
+}
+
+#[tokio::test]
+async fn a_named_login_finds_its_own_key_in_the_xdg_git_config() -> Result<()> {
+    check_replacement_over_a_dormant_key(true).await
+}
+
+async fn check_replacement_over_a_dormant_key(named_xdg_login: bool) -> Result<()> {
+    let harness = Harness::builder(
+        env!("CARGO_BIN_EXE_ngit"),
+        env!("CARGO_BIN_EXE_git-remote-nostr"),
+    )
+    .build()
+    .await?;
+    let repo = harness.fresh_repo()?;
+    let home = harness.home().join(".gitconfig");
+    let xdg = harness.home().join(".config/git/config");
+    std::fs::create_dir_all(xdg.parent().unwrap())?;
+    let (active, dormant) = if named_xdg_login {
+        (&xdg, &home)
+    } else {
+        (&home, &xdg)
+    };
+    let keys = Keys::generate();
+    write_config(dormant, "nostr.nsec", &keys.secret_key().to_bech32()?)?;
+    write_config(dormant, "nostr.npub", &keys.public_key().to_bech32()?)?;
+
+    let previous = Keys::generate().public_key().to_bech32()?;
+    write_config(active, "nostr.signer", &previous)?;
+    write_config(active, "nostr.npub", &previous)?;
+    let next = Keys::generate();
+    let nsec = next.secret_key().to_bech32()?;
+    let mut args = vec!["account", "login", "--offline", "--nsec", &nsec];
+    if named_xdg_login {
+        args.extend(["--profile", "replacement"]);
+    }
+    let login = repo
+        .ngit(args)
+        .env_remove("NGITTEST")
+        .env_remove("GIT_CONFIG_GLOBAL")
+        .output()
+        .await?;
+    assert!(
+        login.status.success(),
+        "{}",
+        String::from_utf8_lossy(&login.stderr)
+    );
+    let whoami = repo
+        .ngit(["account", "whoami", "--offline", "--json"])
+        .env_remove("NGITTEST")
+        .env_remove("GIT_CONFIG_GLOBAL")
+        .output()
+        .await?;
+    assert!(whoami.status.success());
+    let view: Value = serde_json::from_slice(&whoami.stdout)?;
+    let npub = next.public_key().to_bech32()?;
+    assert!(
+        view["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["npub"] == npub && a["active"] == true)
+    );
+    assert_eq!(
+        read_config(active, "nostr.npub")?.as_deref(),
+        Some(npub.as_str())
+    );
+    assert_eq!(
+        read_config(dormant, "nostr.npub")?,
+        Some(keys.public_key().to_bech32()?)
+    );
+    assert!(read_config(dormant, "nostr.nsec")? == Some(keys.secret_key().to_bech32()?));
+    if named_xdg_login {
+        assert_eq!(
+            read_config(&home, "nostr.signer-alias.replacement")?.as_deref(),
+            Some(npub.as_str())
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_explicit_bunker_uses_the_matching_connection_in_user_git_config() -> Result<()> {
+    let harness = Harness::builder(
+        env!("CARGO_BIN_EXE_ngit"),
+        env!("CARGO_BIN_EXE_git-remote-nostr"),
+    )
+    .build()
+    .await?;
+    let repo = harness.fresh_repo()?;
+    let home = harness.home().join(".gitconfig");
+    let xdg = harness.home().join(".config/git/config");
+    std::fs::create_dir_all(xdg.parent().unwrap())?;
+    let account = Keys::generate().public_key().to_bech32()?;
+    let app_key = Keys::generate().secret_key().to_secret_hex();
+    let uri = format!(
+        "bunker://{}?relay=wss%3A%2F%2Frelay.example.com",
+        Keys::generate().public_key().to_hex()
+    );
+    write_config(&xdg, "nostr.npub", &account)?;
+    write_config(&xdg, "nostr.bunker-uri", &uri)?;
+    write_config(&home, "nostr.bunker-app-key", &app_key)?;
+    write_config(&home, "nostr.signer-socket", "false")?;
+    // First the fields describe one connection across the two files. Then
+    // each file contains an independent connection; only XDG holds ours.
+    for separate in [false, true] {
+        if separate {
+            write_config(&xdg, "nostr.bunker-app-key", &app_key)?;
+            write_config(
+                &home,
+                "nostr.npub",
+                &Keys::generate().public_key().to_bech32()?,
+            )?;
+            write_config(
+                &home,
+                "nostr.bunker-uri",
+                &format!(
+                    "bunker://{}?relay=wss%3A%2F%2Fother.example.com",
+                    Keys::generate().public_key().to_hex()
+                ),
+            )?;
+            write_config(
+                &home,
+                "nostr.bunker-app-key",
+                &Keys::generate().secret_key().to_secret_hex(),
+            )?;
+        }
+        let export = repo
+            .ngit(["account", "export-keys", "--signer", &account, "--json"])
+            .env_remove("NGITTEST")
+            .env_remove("GIT_CONFIG_GLOBAL")
+            .output()
+            .await?;
+        assert!(
+            export.status.success(),
+            "{}",
+            String::from_utf8_lossy(&export.stderr)
+        );
+        let state: Value = serde_json::from_slice(&export.stdout)?;
+        let saved = ngit::login::nbunksec::decode(
+            state["nbunksec"]
+                .as_str()
+                .context("missing bunker connection")?,
+        )?;
+        assert!(saved.client_key == app_key);
+        assert_eq!(
+            nostr::nips::nip46::NostrConnectUri::parse(&saved.bunker_uri)?,
+            nostr::nips::nip46::NostrConnectUri::parse(&uri)?
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn global_direct_login_cannot_expose_a_competing_selector() -> Result<()> {
+    check_shadowed_direct_login(false).await
+}
+
+#[tokio::test]
+async fn direct_key_in_xdg_cannot_inherit_a_dormant_bunkers_npub() -> Result<()> {
+    check_shadowed_direct_login(true).await
+}
+
+async fn check_shadowed_direct_login(home_bunker: bool) -> Result<()> {
+    let harness = Harness::builder(
+        env!("CARGO_BIN_EXE_ngit"),
+        env!("CARGO_BIN_EXE_git-remote-nostr"),
+    )
+    .build()
+    .await?;
+    let repo = harness.fresh_repo()?;
+    let home = harness.home().join(".gitconfig");
+    let xdg = harness.home().join(".config/git/config");
+    std::fs::create_dir_all(xdg.parent().unwrap())?;
+    let existing = Keys::generate().public_key();
+    write_config(
+        &xdg,
+        "nostr.signer",
+        &Keys::generate().public_key().to_bech32()?,
+    )?;
+    if home_bunker {
+        let uri = format!("bunker://{}?relay=wss://relay.example", existing.to_hex());
+        write_config(&home, "nostr.bunker-uri", &uri)?;
+        write_config(
+            &home,
+            "nostr.bunker-app-key",
+            &Keys::generate().secret_key().to_secret_hex(),
+        )?;
+        write_config(&home, "nostr.npub", &existing.to_bech32()?)?;
+    } else {
+        write_config(&home, "nostr.signer", &existing.to_bech32()?)?;
+    }
+    let previous = [std::fs::read(&home)?, std::fs::read(&xdg)?];
+    let next = Keys::generate();
+    let nsec = next.secret_key().to_bech32()?;
+    let login = |extra: &[&str]| {
+        let mut command = repo.ngit(["account", "login", "--offline", "--nsec", &nsec]);
+        command
+            .args(extra)
+            .env_remove("NGITTEST")
+            .env_remove("GIT_CONFIG_GLOBAL");
+        command
+    };
+    let result = login(&[]).output().await?;
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("--profile"));
+    assert!([std::fs::read(&home)?, std::fs::read(&xdg)?] == previous);
+    let result = login(&["--profile", "replacement"]).output().await?;
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let whoami = repo
+        .ngit(["account", "whoami", "--offline", "--json"])
+        .env_remove("NGITTEST")
+        .env_remove("GIT_CONFIG_GLOBAL")
+        .output()
+        .await?;
+    let state: Value = serde_json::from_slice(&whoami.stdout)?;
+    let npub = next.public_key().to_bech32()?;
+    assert!(
+        state["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["npub"] == npub && a["active"] == true)
+    );
+    if home_bunker {
+        assert!(read_config(&home, "nostr.bunker-uri")?.is_some());
+        assert_eq!(
+            read_config(&home, "nostr.npub")?,
+            Some(existing.to_bech32()?)
+        );
+    } else {
+        assert!(std::fs::read(&xdg)? == previous[1]);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn global_logout_leaves_the_invoking_users_login_alone() -> Result<()> {
     let harness = Harness::builder(
         env!("CARGO_BIN_EXE_ngit"),
