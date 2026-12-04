@@ -1,7 +1,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::OnceLock,
 };
 
@@ -676,12 +676,23 @@ pub(crate) fn reactivate_profile(alias: &str) -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug)]
+pub(super) struct ForgottenProfile(String);
+
+impl fmt::Display for ForgottenProfile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&missing_profile_credentials_message(&self.0))
+    }
+}
+
+impl std::error::Error for ForgottenProfile {}
+
 /// Prevent old Git alias mappings from silently selecting a different session
 /// after this machine's profile has been explicitly removed.
 pub fn ensure_profile_not_forgotten(alias: &str) -> Result<()> {
     let alias = normalize_alias(alias)?;
     if file_store::get_value(&format!("{FORGOTTEN_PROFILE_PREFIX}{alias}"))?.is_some() {
-        bail!("{}", missing_profile_credentials_message(&alias));
+        return Err(ForgottenProfile(alias).into());
     }
     Ok(())
 }
@@ -1045,6 +1056,102 @@ fn store_file(name: &str, keys: &Keys) -> Result<()> {
 /// Location of ngit's file store, for user-facing messages.
 pub fn file_store_path() -> Result<PathBuf> {
     file_store::path()
+}
+
+/// Where ngit keeps the client secrets NIP-5F signers give it, by socket path.
+/// The file is user-only (0600 in a 0700 directory), like the file store, but
+/// separate from it: a client secret identifies ngit to one signer and is no
+/// account credential.
+fn signer_socket_secrets_path() -> Result<PathBuf> {
+    #[cfg(test)]
+    if let Some(path) = TEST_SIGNER_SOCKET_SECRETS.with(|path| path.borrow().clone()) {
+        return Ok(path);
+    }
+    // Keep test writes beside the debug-only redirected credential file.
+    #[cfg(debug_assertions)]
+    if let Ok(credentials) = std::env::var(FILE_ENV) {
+        let mut path = PathBuf::from(credentials).into_os_string();
+        path.push(".signer-socket");
+        return Ok(PathBuf::from(path));
+    }
+    Ok(crate::get_dirs()?.data_dir().join("signer-socket.json"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Unit tests keep client secrets in their own file, per test thread.
+    pub(crate) static TEST_SIGNER_SOCKET_SECRETS: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The client secret the signer at `socket` last gave ngit, if any.
+pub fn signer_socket_secret(socket: &Path) -> Result<Option<String>> {
+    file_store::get_value_at(&signer_socket_secrets_path()?, &signer_socket_key(socket))
+}
+
+/// The store key for a socket: its canonical absolute path, so a relative
+/// path names the socket it reaches from here. Paths that aren't UTF-8 keep
+/// their bytes, hex-encoded; canonical paths start with `/`, so the two forms
+/// can't collide.
+fn signer_socket_key(socket: &Path) -> String {
+    let socket = crate::signer_socket::canonical_path(socket);
+    if let Some(path) = socket.to_str() {
+        return path.to_string();
+    }
+    #[cfg(unix)]
+    {
+        use std::{fmt::Write, os::unix::ffi::OsStrExt};
+        socket
+            .as_os_str()
+            .as_bytes()
+            .iter()
+            .fold("bytes:".to_string(), |mut key, byte| {
+                let _ = write!(key, "{byte:02x}");
+                key
+            })
+    }
+    #[cfg(not(unix))]
+    {
+        socket.to_string_lossy().into_owned()
+    }
+}
+
+/// Open the lock that keeps ngit's logins to local signers one process at a
+/// time, so concurrent first runs don't each get a secret, the last write
+/// orphaning the other's logins. Lock the returned file (blocking) to hold it.
+pub fn signer_socket_login_lock() -> Result<std::fs::File> {
+    let path = signer_socket_secrets_path()?;
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut directory = std::fs::DirBuilder::new();
+    directory.recursive(true);
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+        directory.mode(0o700);
+        options.mode(0o600);
+    }
+    directory
+        .create(parent)
+        .with_context(|| format!("failed to create {}", parent.display()))?;
+    let mut lock_path = path.into_os_string();
+    lock_path.push(".login-lock");
+    options
+        .open(&lock_path)
+        .with_context(|| format!("failed to open {}", Path::new(&lock_path).display()))
+}
+
+/// Replace the client secret for the signer at `socket`.
+pub fn store_signer_socket_secret(socket: &Path, secret: &str) -> Result<()> {
+    file_store::set_value_at(
+        &signer_socket_secrets_path()?,
+        &signer_socket_key(socket),
+        secret,
+    )
 }
 
 /// Enumerate public account identifiers and aliases known to ngit's
@@ -2117,6 +2224,30 @@ mod file_store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signer_socket_keys_are_absolute_and_keep_path_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (one, two) = (dir.path().join("one"), dir.path().join("two"));
+        for directory in [&one, &two] {
+            std::fs::create_dir(directory).unwrap();
+            std::fs::write(directory.join("signer.sock"), "").unwrap();
+        }
+        let (one, two) = (
+            signer_socket_key(&one.join("signer.sock")),
+            signer_socket_key(&two.join("signer.sock")),
+        );
+        assert_ne!(one, two);
+        assert!(Path::new(&one).is_absolute());
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let raw = dir.path().join(std::ffi::OsStr::from_bytes(b"s\xffock"));
+            let key = signer_socket_key(&raw);
+            assert!(key.starts_with("bytes:"));
+            assert!(key.ends_with("73ff6f636b"));
+        }
+    }
 
     #[test]
     fn pointer_round_trip_and_verification() -> Result<()> {

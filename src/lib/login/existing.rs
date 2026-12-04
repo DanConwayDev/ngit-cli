@@ -29,7 +29,7 @@ use crate::{
     },
     output_mode::TransientLine,
     remote_signer::NostrConnect,
-    signer_socket::{self, SocketProbe, SocketSigner},
+    signer_socket::{self, SocketLogin, SocketProbe, SocketSigner},
 };
 
 #[derive(Debug)]
@@ -38,7 +38,7 @@ pub(super) struct SignerInfoNotFound;
 impl std::fmt::Display for SignerInfoNotFound {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(
-            "no signing account selected.\nRun `ngit account login`, or select an existing account with `--signer`.",
+            "no signing account selected.\nRun `ngit account login` (add `--socket` to use your local signer app), or select an existing account with `--signer`.",
         )
     }
 }
@@ -81,23 +81,18 @@ pub async fn load_existing_login(
     prompt_for_password: bool,
     fetch_profile_updates: bool,
 ) -> Result<(Arc<crate::NgitSigner>, UserRef, SignerInfoSource)> {
-    let resolved = get_signer_info(git_repo, signer_info, password, source).await;
-    let (info, mut source, alias) = match resolved {
-        Ok(resolved) => resolved,
-        Err(error) if source.is_none() && error.downcast_ref::<SignerInfoNotFound>().is_some() => {
-            let Some(path) = signer_socket::socket_path(git_repo)? else {
-                return Err(error);
-            };
-            match socket_signer_info(path, None).await {
-                Ok(info) => (info, SignerInfoSource::SignerSocket, None),
-                Err(socket_error) if signer_socket::is_not_found(&socket_error) => {
-                    return Err(error);
-                }
-                Err(error) => return Err(error),
-            }
-        }
-        Err(error) => return Err(error),
-    };
+    // A socket signer has no default account, so there is no fallback to one:
+    // without a selected login, ngit isn't logged in.
+    // Only a command loading its signer may log in to the socket, for an
+    // npub selected on its command line.
+    let (info, mut source, alias) = get_signer_info_with_probe(
+        git_repo,
+        signer_info,
+        password,
+        source,
+        &mut SocketProbe::signing(),
+    )
+    .await?;
     let (signer, public_key) = get_signer(&info, prompt_for_password).await?;
     if matches!(info, SignerInfo::Socket { .. }) {
         source = SignerInfoSource::SignerSocket;
@@ -118,11 +113,35 @@ pub async fn load_existing_login(
     Ok((signer, user_ref, source))
 }
 
-pub async fn socket_signer_info(
+/// Log in to the local signer. With `account`, use it if ngit is already
+/// logged in to it there; otherwise the signer asks the user to pick an
+/// account, which must be `account` when one was named.
+pub async fn socket_login(
     path: std::path::PathBuf,
     account: Option<PublicKey>,
 ) -> Result<SignerInfo> {
-    let signer = SocketSigner::connect(path.clone(), account).await?;
+    if let Some(account) = account {
+        match signer_socket::ping(path.clone(), Some(account)).await {
+            Ok(()) => {
+                return Ok(SignerInfo::Socket {
+                    path,
+                    npub: account.to_bech32()?,
+                });
+            }
+            Err(error) if signer_socket::is_not_found(&error) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    crate::report_message!(
+        "info",
+        "account_diagnostic",
+        "Asking your local signer to log ngit in{}; approve it there.",
+        match account {
+            Some(account) => format!(" (pick {})", account.to_bech32()?),
+            None => String::new(),
+        }
+    );
+    let signer = SocketSigner::login(path.clone(), account).await?;
     Ok(SignerInfo::Socket {
         path,
         npub: signer.public_key().to_bech32()?,
@@ -584,32 +603,154 @@ pub fn signer_is_available(git_repo: &Option<&Repo>, npub: &str) -> Result<bool>
 /// Account policy inferred from saved selection metadata, without signing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SocketSelection {
-    Fallback,
+    /// No login is selected. The socket signer has no default account, so
+    /// nothing signs.
+    Unselected,
     Prefer(PublicKey),
     Required(PublicKey),
     OtherBackend,
 }
 
-pub fn socket_selection(git_repo: &Option<&Repo>) -> Result<SocketSelection> {
+enum ConfiguredLogin {
+    Selector(String),
+    Legacy(SignerInfoSource),
+}
+
+fn configured_login(git_repo: &Option<&Repo>) -> Result<Option<ConfiguredLogin>> {
     for scope in selection_scopes(git_repo) {
         if let Some(selector) = config_value(git_repo, scope, "nostr.signer")? {
+            return Ok(Some(ConfiguredLogin::Selector(selector)));
+        }
+        for key in ["nostr.nsec", "nostr.bunker-uri", "nostr.bunker-app-key"] {
+            if config_value(git_repo, scope, key)?.is_some() {
+                return Ok(Some(ConfiguredLogin::Legacy(match scope {
+                    ConfigScope::Local => SignerInfoSource::GitLocal,
+                    ConfigScope::Global => SignerInfoSource::GitGlobal,
+                    ConfigScope::System => SignerInfoSource::GitSystem,
+                })));
+            }
+        }
+    }
+    Ok(None)
+}
+
+pub fn socket_selection(git_repo: &Option<&Repo>) -> Result<SocketSelection> {
+    match configured_login(git_repo)? {
+        Some(ConfiguredLogin::Selector(selector)) => {
             let target = resolve_selector_npub(git_repo, &selector)?;
             let public_key = PublicKey::parse(&target.npub)?;
-            return Ok(if selector.starts_with("npub1") {
+            Ok(if selector.starts_with("npub1") {
                 SocketSelection::Prefer(public_key)
             } else if target.credential.as_deref() == Some(credential_store::SOCKET_BINDING) {
                 SocketSelection::Required(public_key)
             } else {
                 SocketSelection::OtherBackend
-            });
+            })
         }
-        for key in ["nostr.nsec", "nostr.bunker-uri", "nostr.bunker-app-key"] {
-            if config_value(git_repo, scope, key)?.is_some() {
-                return Ok(SocketSelection::OtherBackend);
+        Some(ConfiguredLogin::Legacy(_)) => Ok(SocketSelection::OtherBackend),
+        None => Ok(SocketSelection::Unselected),
+    }
+}
+
+/// Identify the selected account for cached repository information. A public
+/// selection is sufficient even if its signer is locked or has no grant.
+pub async fn offline_public_key(
+    git_repo: &Option<&Repo>,
+    signer_info: &Option<SignerInfo>,
+    password: &Option<String>,
+) -> Result<Option<PublicKey>> {
+    let npub = match signer_info {
+        Some(SignerInfo::Selection { selector }) => match resolve_selector_npub(git_repo, selector)
+        {
+            Ok(target) => target.npub,
+            Err(error) if selector_may_be_profile_name(selector, &error) => {
+                resolve_selection_by_profile_name(git_repo, selector, password)
+                    .await?
+                    .npub
             }
+            Err(error) => return Err(error),
+        },
+        Some(info) => return command_signer_public_key(info, password),
+        None => match configured_login(git_repo)? {
+            Some(ConfiguredLogin::Selector(selector)) => {
+                resolve_selector_npub(git_repo, &selector)?.npub
+            }
+            Some(ConfiguredLogin::Legacy(source)) => {
+                let (info, _, _) =
+                    get_signer_info(git_repo, &None, password, &Some(source)).await?;
+                return command_signer_public_key(&info, password);
+            }
+            None => return Ok(None),
+        },
+    };
+    PublicKey::parse(&npub)
+        .context("selected signer has an invalid npub")
+        .map(Some)
+}
+
+/// Socket accounts saved selections here may still sign as, with the socket
+/// each scope signs through. Other repositories' selections are not searched.
+#[derive(Debug, Default)]
+pub struct SocketReferences {
+    /// npub selections and socket-profile selections, by canonical socket.
+    scoped: BTreeSet<(std::path::PathBuf, PublicKey)>,
+    /// Socket profiles, which any context may select.
+    profiles: BTreeSet<PublicKey>,
+}
+
+impl SocketReferences {
+    pub fn uses(&self, socket: Option<&std::path::Path>, account: &PublicKey) -> bool {
+        self.profiles.contains(account)
+            || socket.is_some_and(|socket| {
+                self.scoped
+                    .contains(&(signer_socket::canonical_path(socket), *account))
+            })
+    }
+}
+
+pub fn socket_account_references(git_repo: &Option<&Repo>) -> Result<SocketReferences> {
+    // A forgotten profile can still have an old Git alias. It cannot use a
+    // grant. Other lookup failures leave the reference unknown.
+    let retained = |selector: &str| match resolve_selector_npub(git_repo, selector) {
+        Ok(target) => Ok(Some(target)),
+        Err(error) if error.is::<credential_store::ForgottenProfile>() => Ok(None),
+        Err(error) => Err(error),
+    };
+    let mut references = SocketReferences::default();
+    for scope in selection_scopes(git_repo) {
+        let Some(selector) = config_value(git_repo, scope, "nostr.signer")? else {
+            continue;
+        };
+        let Some(target) = retained(&selector)? else {
+            continue;
+        };
+        if !selector.starts_with("npub1")
+            && target.credential.as_deref() != Some(credential_store::SOCKET_BINDING)
+        {
+            continue;
+        }
+        // The socket this scope signs through: a repository's own setting
+        // applies to its local login, Git's non-local config to the others.
+        let socket = match scope {
+            ConfigScope::Local => signer_socket::socket_location(git_repo)?,
+            ConfigScope::Global | ConfigScope::System => signer_socket::socket_location(&None)?,
+        };
+        if let Some(socket) = socket {
+            references.scoped.insert((
+                signer_socket::canonical_path(&socket),
+                PublicKey::parse(&target.npub)?,
+            ));
         }
     }
-    Ok(SocketSelection::Fallback)
+    for alias in configured_alias_names(git_repo)? {
+        let Some(target) = retained(&alias)? else {
+            continue;
+        };
+        if target.credential.as_deref() == Some(credential_store::SOCKET_BINDING) {
+            references.profiles.insert(PublicKey::parse(&target.npub)?);
+        }
+    }
+    Ok(references)
 }
 
 fn config_value(git_repo: &Option<&Repo>, scope: ConfigScope, key: &str) -> Result<Option<String>> {
@@ -685,11 +826,54 @@ pub async fn resolve_selection_with_probe(
     allow_profile_name: bool,
     probe: &mut SocketProbe,
 ) -> Result<ResolvedSelection> {
+    resolve_selection_at_scope(
+        git_repo,
+        git_repo,
+        selector,
+        password,
+        allow_profile_name,
+        probe,
+    )
+    .await
+}
+
+/// Resolve credentials in the current repository, probing socket accounts in
+/// the scope where the login will be saved. The caller completes any socket
+/// login after validating its profile and storage policy.
+pub async fn prepare_login_selection(
+    git_repo: &Option<&Repo>,
+    socket_scope: &Option<&Repo>,
+    selector: &str,
+    password: &Option<String>,
+    allow_profile_name: bool,
+) -> Result<ResolvedSelection> {
+    resolve_selection_at_scope(
+        git_repo,
+        socket_scope,
+        selector,
+        password,
+        allow_profile_name,
+        &mut SocketProbe::deferred_login(),
+    )
+    .await
+}
+
+async fn resolve_selection_at_scope(
+    git_repo: &Option<&Repo>,
+    socket_scope: &Option<&Repo>,
+    selector: &str,
+    password: &Option<String>,
+    allow_profile_name: bool,
+    probe: &mut SocketProbe,
+) -> Result<ResolvedSelection> {
+    // Set when the socket says ngit isn't logged in to this npub there. An
+    // explicit selection may then log in, if no saved credential has it.
+    let mut socket_for_login = None;
     if selector.starts_with("npub1") {
         let account = PublicKey::parse(selector).context("--signer contains an invalid npub")?;
-        if let Some(path) = signer_socket::socket_path(git_repo)? {
-            match probe.public_key(path.clone(), Some(account)).await {
-                Ok(_) => {
+        if let Some(path) = signer_socket::socket_path(socket_scope)? {
+            match probe.check(path.clone(), Some(account)).await {
+                Ok(()) => {
                     let signer_info = SignerInfo::Socket {
                         path,
                         npub: account.to_bech32()?,
@@ -700,7 +884,9 @@ pub async fn resolve_selection_with_probe(
                         alias: None,
                     });
                 }
-                Err(error) if signer_socket::is_not_found(&error) => {}
+                Err(error) if signer_socket::is_not_found(&error) => {
+                    socket_for_login = Some(path);
+                }
                 Err(error) => return Err(error),
             }
         }
@@ -715,10 +901,10 @@ pub async fn resolve_selection_with_probe(
             let signer_info = if target.credential.as_deref()
                 == Some(credential_store::SOCKET_BINDING)
             {
-                let path = signer_socket::socket_path(git_repo)?.context("this profile requires a local signer socket; enable nostr.signer-socket and start your signer application")?;
+                let path = signer_socket::socket_path(socket_scope)?.context("this profile requires a local signer socket; enable nostr.signer-socket and start your signer application")?;
                 if probe.is_inventory() {
                     probe
-                        .public_key(path.clone(), Some(PublicKey::parse(&target.npub)?))
+                        .check(path.clone(), Some(PublicKey::parse(&target.npub)?))
                         .await?;
                 }
                 SignerInfo::Socket {
@@ -733,13 +919,35 @@ pub async fn resolve_selection_with_probe(
                     bunker_app_key: signer.client_nsec,
                     npub: Some(target.npub.clone()),
                 }
+            } else if let Some(signer_info) =
+                resolve_signer_for_npub(git_repo, &target.npub, password)?
+            {
+                signer_info
+            } else if let Some(path) = socket_for_login
+                .clone()
+                .filter(|_| allow_profile_name && probe.login() != SocketLogin::Never)
+            {
+                // Explicitly asked for, so log in; the user must pick this npub.
+                let account = PublicKey::parse(&target.npub)?;
+                if probe.login() == SocketLogin::Deferred {
+                    SignerInfo::Socket {
+                        path,
+                        npub: target.npub.clone(),
+                    }
+                } else {
+                    socket_login(path, Some(account)).await?
+                }
+            } else if socket_for_login.is_some() {
+                bail!(
+                    "selected signer {} is not available in the OS credential store, credentials.json, or git config, and {}",
+                    target.npub,
+                    signer_socket::not_logged_in_message(&target.npub)
+                );
             } else {
-                resolve_signer_for_npub(git_repo, &target.npub, password)?.ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "selected signer {} is not available in the OS credential store, credentials.json, or git config",
-                        target.npub
-                    )
-                })?
+                bail!(
+                    "selected signer {} is not available in the OS credential store, credentials.json, or git config",
+                    target.npub
+                );
             };
             Ok(ResolvedSelection {
                 signer_info,
@@ -967,7 +1175,10 @@ fn resolve_signer_for_npub(
     // Every nsec source is considered before any bunker source. A matching
     // but unusable nsec profile fails instead of silently switching methods.
     for scope in selection_scopes(git_repo) {
-        let Some(nsec) = matching_nsec_config(git_repo, scope, expected_npub)? else {
+        let Some(nsec) = find_git_credential(git_repo, scope, "nostr.nsec", |value| {
+            matching_nsec_config(value, expected_npub)
+        })?
+        else {
             continue;
         };
         return Ok(Some(SignerInfo::Nsec {
@@ -1029,19 +1240,25 @@ fn resolve_signer_for_npub(
     // Legacy flat bunker fields remain readable, but a profile is only a
     // candidate when all of its fields come from the same scope.
     for scope in selection_scopes(git_repo) {
-        if config_value(git_repo, scope, "nostr.npub")?.as_deref() != Some(expected_npub) {
-            continue;
-        }
-        let Some(bunker_uri) = config_value(git_repo, scope, "nostr.bunker-uri")? else {
+        let Some((bunker_uri, app_key)) =
+            find_git_credential(git_repo, scope, "nostr.bunker-uri", |value| {
+                if value("nostr.npub")?.as_deref() != Some(expected_npub) {
+                    return Ok(None);
+                }
+                let Some(uri) = value("nostr.bunker-uri")? else {
+                    return Ok(None);
+                };
+                Ok(Some((uri, value("nostr.bunker-app-key")?)))
+            })?
+        else {
             continue;
         };
-        let app_key =
-            config_value(git_repo, scope, "nostr.bunker-app-key")?.with_context(|| {
-                format!(
-                    "{} git config has a matching bunker URI but no bunker app key",
-                    scope.label()
-                )
-            })?;
+        let app_key = app_key.with_context(|| {
+            format!(
+                "{} git config has a matching bunker URI but no bunker app key",
+                scope.label()
+            )
+        })?;
         return Ok(Some(SignerInfo::Bunker {
             bunker_uri,
             bunker_app_key: resolve_scope_secret(git_repo, scope, &app_key, false)?,
@@ -1211,15 +1428,78 @@ pub fn resolve_selector_npub(git_repo: &Option<&Repo>, selector: &str) -> Result
     )
 }
 
-fn matching_nsec_config(
+/// An existing profile pins the account offered to socket login. A new or
+/// deliberately forgotten name can be bound after the user picks an account.
+pub fn socket_profile_login_account(
+    git_repo: &Option<&Repo>,
+    alias: &str,
+) -> Result<Option<PublicKey>> {
+    let npub = match resolve_selector_npub(git_repo, alias) {
+        Ok(target) => Some(target.npub),
+        Err(error)
+            if error.is::<SignerAliasNotFound>()
+                || error.is::<credential_store::ForgottenProfile>() =>
+        {
+            None
+        }
+        Err(error)
+            if matches!(
+                error.downcast_ref::<credential_store::LookupError>(),
+                Some(credential_store::LookupError::Unavailable(_))
+            ) =>
+        {
+            // A missing session keyring permits file fallback. Read the same
+            // public index used to guard alias writes before asking the signer.
+            credential_store::inventory()?
+                .aliases
+                .remove(&credential_store::normalize_alias(alias)?)
+        }
+        Err(error) => return Err(error),
+    };
+    npub.as_deref()
+        .map(PublicKey::parse)
+        .transpose()
+        .context("socket profile has an invalid npub")
+}
+
+/// An explicit account can have a complete credential in either user file.
+/// Prefer a matching record from one file. Keep the effective Git view as
+/// fallback for existing configurations that split fields between files.
+fn find_git_credential<T>(
     git_repo: &Option<&Repo>,
     scope: ConfigScope,
+    credential_key: &str,
+    find: impl Fn(&dyn Fn(&str) -> Result<Option<String>>) -> Result<Option<T>>,
+) -> Result<Option<T>> {
+    if matches!(scope, ConfigScope::Global) {
+        let files = open_global_configs_for_repo(git_repo)?;
+        if let [home, xdg] = files.as_slice() {
+            let npub = |config| super::LoginConfig::file_value(config, "nostr.npub");
+            let distinct_accounts =
+                matches!((npub(home)?, npub(xdg)?), (Some(a), Some(b)) if a != b);
+            if distinct_accounts
+                || (home.get_entry(credential_key).is_ok() && xdg.get_entry(credential_key).is_ok())
+            {
+                for file in &files {
+                    if let Some(found) = find(&|key| super::LoginConfig::file_value(file, key))? {
+                        return Ok(Some(found));
+                    }
+                }
+                return Ok(None);
+            }
+        }
+    }
+    find(&|key| config_value(git_repo, scope, key))
+}
+
+fn matching_nsec_config(
+    value: &dyn Fn(&str) -> Result<Option<String>>,
     expected_npub: &str,
 ) -> Result<Option<String>> {
-    let Some(nsec) = config_value(git_repo, scope, "nostr.nsec")? else {
+    let Some(nsec) = value("nostr.nsec")? else {
         return Ok(None);
     };
-    if config_value(git_repo, scope, "nostr.npub")?.as_deref() == Some(expected_npub)
+    if value("nostr.npub")?.as_deref() == Some(expected_npub)
         || credential_store::parse_pointer(&nsec) == Some(expected_npub)
     {
         return Ok(Some(nsec));
@@ -1291,7 +1571,7 @@ async fn get_signer(
     match signer_info {
         SignerInfo::Socket { path, npub } => {
             let public_key = PublicKey::parse(npub)?;
-            let signer = SocketSigner::connect(path.clone(), Some(public_key)).await?;
+            let signer = SocketSigner::connect(path.clone(), public_key).await?;
             Ok((
                 Arc::new(crate::NgitSigner::Socket(Arc::new(signer))),
                 public_key,

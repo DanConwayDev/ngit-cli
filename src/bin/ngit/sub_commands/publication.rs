@@ -13,7 +13,11 @@ use ngit::{
         fetching_without_summary, get_events_from_local_cache,
     },
     git::{Repo, RepoActions},
-    login::{self, existing::load_existing_login, user::UserRef},
+    login::{
+        self,
+        existing::{load_existing_login, offline_public_key},
+        user::{UserRef, get_user_details},
+    },
     repo_lookup::RepositoryLookup,
     repo_ref::{RepoRef, get_resolved_repo_coordinate_when_remote_unknown},
 };
@@ -175,37 +179,56 @@ impl PublicationContext {
         let selected =
             get_resolved_repo_coordinate_when_remote_unknown(&git_repo, &mut client).await?;
 
-        let login = match login_mode {
-            LoginMode::Optional => optional_login(
-                load_existing_login(
-                    &Some(&git_repo),
-                    auth.info,
-                    auth.password,
-                    &None,
-                    Some(&client),
-                    true,
-                    false,
-                    false,
-                )
-                .await,
-                auth.info.is_some(),
-            )?,
-            LoginMode::Required => Some(
-                login::login_or_signup(
-                    &Some(&git_repo),
-                    auth.info,
-                    auth.password,
-                    Some(&client),
-                    true,
-                )
-                .await?,
-            ),
-        };
-        let (signer, user_ref) = if let Some((signer, user_ref, _)) = login {
-            client.set_signer(Arc::clone(&signer)).await;
-            (Some(signer), Some(user_ref))
+        let (signer, user_ref) = if offline {
+            let identity = offline_public_key(&Some(&git_repo), auth.info, auth.password).await;
+            let key = optional_login(
+                identity,
+                auth.info.is_some() || login_mode == LoginMode::Required,
+            )?
+            .flatten();
+            let user = match key {
+                Some(key) => {
+                    Some(get_user_details(&key, None, Some(git_repo_path), true, false).await?)
+                }
+                None if login_mode == LoginMode::Required => {
+                    anyhow::bail!("select an account to identify its cached publications")
+                }
+                None => None,
+            };
+            (None, user)
         } else {
-            (None, None)
+            let login = match login_mode {
+                LoginMode::Optional => optional_login(
+                    load_existing_login(
+                        &Some(&git_repo),
+                        auth.info,
+                        auth.password,
+                        &None,
+                        Some(&client),
+                        true,
+                        false,
+                        false,
+                    )
+                    .await,
+                    auth.info.is_some(),
+                )?,
+                LoginMode::Required => Some(
+                    login::login_or_signup(
+                        &Some(&git_repo),
+                        auth.info,
+                        auth.password,
+                        Some(&client),
+                        true,
+                    )
+                    .await?,
+                ),
+            };
+            if let Some((signer, user_ref, _)) = login {
+                client.set_signer(Arc::clone(&signer)).await;
+                (Some(signer), Some(user_ref))
+            } else {
+                (None, None)
+            }
         };
 
         let mut lookup = RepositoryLookup::from_resolved(&git_repo, &selected)?;

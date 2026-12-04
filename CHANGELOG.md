@@ -14,8 +14,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   repository and commit. Use `ci status` for a snapshot or keep using
   `ci status --watch` to follow updates.
 
+### Changed
+
+- Speak the revised NIP-5F local signer protocol, where signers have no
+  default account. Log in with `ngit account login --socket [npub]`: the
+  signer asks you to pick an account and ngit saves it as the login. Without
+  a login, ngit no longer signs as the signer's active account. ngit keeps
+  the client secret a signer gives it in a user-only file, checks saved
+  socket logins with a non-interactive ping and requires a valid pong before
+  using them. It logs out of an account in the signer
+  when its last selection here is removed, warning when the signer is
+  unreachable or does not confirm revocation. A locked signer stops ordinary
+  logout of a bare npub before ngit deletes a stored credential.
+  Global login, account reactivation, and logout use the global socket even
+  inside a repository with its own socket. Socket discovery honors both user
+  Git config files and system settings before the environment fallback.
+  Named socket login reports unreadable profile data before requesting access.
+  A removed profile's old Git alias no longer keeps its socket grant alive.
+  `--signer <npub>` and `account login <npub>` ask the signer to log in when
+  neither it nor stored credentials have the account; status and inventory
+  lookups never do. ngit
+  also finds the socket at `$NOSTR_SIGNER_SOCKET`. Signers on the earlier
+  draft need updating, and existing socket logins need logging in again.
+
 ### Fixed
 
+- Global login and logout edit the file that holds the active login when both
+  user Git configs exist. A new selection follows Git’s global write path.
+  If another global login would mask a direct replacement or its npub, ngit explains
+  how to select the new account by profile before changing the login.
+  Direct key logins save their verified npub alongside the key or its pointer.
+  An explicitly selected account can use its matching Git credential from
+  either user file.
+
+- Cached repository info and offline release, application, and asset reads
+  identify the selected account without contacting a signer or asking for a grant.
+- Keep Windows builds working with the revised Unix socket signer protocol.
 - Reusing private GRASP relays across repositories skips encryption, signing,
   and publication of an unchanged private Git relay list. On Unix, ngit caches
   the plaintext of a newly published list before verifying it.

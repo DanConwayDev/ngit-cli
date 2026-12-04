@@ -215,58 +215,92 @@ requires an alias instead of advertising an ambiguous selector.
 ## Local signer socket
 
 ngit can sign without holding any secret at all. When a signer daemon listens
-on a Unix socket speaking the draft NIP-5F protocol
-([nostr-protocol/nips#1862](https://github.com/nostr-protocol/nips/pull/1862)),
-such as [nostrd] or Amber Desktop, ngit asks it for signatures and NIP-44
-encryption instead of reading a key or opening a bunker connection.
+on a Unix socket speaking the draft NIP-5F protocol, such as [nostrd] or Amber
+Desktop, ngit asks it for signatures and NIP-44 encryption instead of reading
+a key or opening a bunker connection.
 
-ngit looks for the socket at `~/.local/share/nostr/signer.sock`, where NIP-5F
-clients look, or at the path in the `nostr.signer-socket` Git-config item.
-Setting `nostr.signer-socket` to `false` turns the socket off.
+ngit looks for the socket at the path in the `nostr.signer-socket` Git-config
+item, else at `$NOSTR_SIGNER_SOCKET`, else at
+`~/.local/share/nostr/signer.sock`, where NIP-5F clients look. Setting
+`nostr.signer-socket` to `false` turns the socket off.
+
+The signer has no default or active account. ngit logs in to it like an app
+logs in to NIP-55's Android signers: `ngit account login --socket` asks the
+signer for an account, the signer asks the user to pick one (or uses a choice
+made in advance in its settings), and ngit saves the returned npub as the
+login. ngit names that account in every request afterwards, and checks a
+saved login with the protocol's `ping`, which never asks the user anything.
+Without a selected login nothing signs, even when the socket is up.
+
+The signer may give ngit a client secret with any response, which identifies
+ngit to it next time. ngit keeps the latest one per socket, by its absolute
+path (a relative `nostr.signer-socket` names a different socket in each
+directory), in `signer-socket.json` in its data directory, a user-only file (0600 in a 0700
+directory), never in Git config, and presents it whenever it connects. Logins
+through the socket happen one ngit process at a time, so concurrent first runs
+can't end up with different secrets.
 
 An npub selects an identity; a named profile selects a saved backend.
-`--signer <npub>` and `nostr.signer=<npub>` prefer the socket for that exact
-account, including non-active accounts. They use ngit's stored credentials
-only when the socket is absent/disabled or reports "account not found".
-Locked signers and other socket errors fail without changing backend.
-Explicit nsec/bunker credentials and ordinary profiles retain their existing
-backend, even when the socket holds the same identity.
-
-With no login selected, the daemon's active account is the fallback. Saved
-but inactive profiles do not prevent this.
+`--signer <npub>` and `nostr.signer=<npub>` use the socket when ngit is logged
+in to that account there, and ngit's stored credentials otherwise. When there
+are none, `--signer <npub>` asks the signer to log in and fails unless the
+user picks that npub; `account login <npub>` does the same once its other
+checks pass. When activating a socket profile or npub globally, ngit checks
+the global socket even if the current repository uses a different signer.
+A repository login or profile-only login uses the repository's endpoint.
+Nothing else asks the signer to log in: account inventory and
+status lookups such as `skill status` only `ping`. Locked signers and other
+socket errors fail without changing backend. Explicit nsec/bunker credentials and ordinary profiles
+retain their existing backend, even when the socket holds the same identity.
 
 ```sh
-ngit --signer <npub> issue create --subject "Bug" --body "Details"
-git -c nostr.signer=<npub> push origin pr/topic
-# Pin the daemon's current identity and the socket backend:
-ngit account login --socket --profile desktop
-# Or save a particular identity without activating it:
-ngit account login <npub> --socket --profile desktop --no-activate
+# Log in; the account picked in the signer becomes the default login:
+ngit account login --socket
+# Require a particular account, for this repository only:
+ngit account login --socket <npub> --local
+# Or save a socket profile without activating it:
+ngit account login --socket <npub> --profile desktop --no-activate
 ngit account login --local desktop
 ngit --signer desktop issue create --subject "Bug" --body "Details"
 ```
 
 A socket profile stores only an npub and a public backend binding, using the
-existing profile store in auto/file mode. It requires the socket to hold that
-identity and never falls back to local keys or a bunker. Saving a profile
-from an npub that resolves through the socket also binds that backend;
-`--socket` explicitly requires it when creating the profile. The name
-`socket` is not reserved and has no special selection behavior.
+existing profile store in auto/file mode. It requires ngit to be logged in to
+that identity in the signer and never falls back to local keys or a bunker.
+The name `socket` is not reserved and has no special selection behavior.
 
-Each command pins the public key for all requests. Changing the daemon's
-active account affects automatic fallback on the next command, but cannot
-change a profile's pinned identity or an operation already running.
+Signers may end a login: it went unused and expired, the user revoked it, or
+the signer no longer recognizes ngit's secret. NIP-5F reports all of these as
+"not logged in". ngit then fails with the command to log in again, and leaves
+the saved selection in place rather than deleting configuration on its own.
 
-`account whoami` reports availability and the effective socket account;
-JSON exposes this separately in `socket`. Inventory probes are bounded and
-do not sign anything. A socket file existing is not proof of readiness.
+`account whoami` reports availability and the selected socket account; JSON
+exposes this separately in `socket`. Inventory probes are bounded, use only
+`ping`, and do not sign anything. A socket file existing is not proof of
+readiness.
 
-Logout removes ngit's selected profile and its binding as usual, then reports
-any socket fallback. It does not delete the external account's keys or revoke
-signer permissions. With only automatic socket signing active, logout errors
-with instructions to manage the account in the signer application or disable
-socket signing. `logout --all` cannot revoke the external signer either.
-`export-keys` cannot export a socket account's secrets.
+Logout removes ngit's selected profile and its binding as usual, then logs
+ngit out of that account with the protocol's `disconnect`, which never asks
+the user. It sends it to the socket the cleared scope signs through: `logout
+--global` reaches the global configuration's socket even where a repository
+overrides it. It skips this while another selection in this repository,
+non-local Git config or a socket profile still uses the account through that
+socket. Selections in other repositories aren't searched; if one used the
+account, it asks to log in again next time. `--keep-credentials` keeps the
+signer's login too.
+
+Logout decides what a bare npub selection holds by the same rule as signing.
+If the signer confirms ngit's login, the selection names no stored credential,
+so removing it never needs the credential store (which may be unreachable, as
+without a session bus) and keeps any key stored for that npub. If the signer
+has no login for it, or no socket is there, stored credentials are what sign
+and are what logout removes. A locked or unresponsive signer stops logout
+before anything is deleted; `--keep-credentials` still clears the selection.
+A socket-bound profile already identifies its backend. Logout can remove
+the profile locally even while the signer is locked. If ngit cannot revoke
+the grant, it warns that you can revoke access in your signer app. Logout never deletes the signer's keys, and
+`logout --all` does not log ngit out in the signer. `export-keys` cannot export a socket account's
+secrets.
 
 ```sh
 git config --global nostr.signer-socket false
