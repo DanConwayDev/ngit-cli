@@ -131,6 +131,30 @@ pub fn pr_upgrade_root(commits_events: &[Event]) -> Option<Event> {
         .cloned()
 }
 
+fn proposal_history(
+    grasp_only: bool,
+    proposal: &Event,
+    events: Vec<Event>,
+) -> Result<(Vec<Event>, Option<Event>)> {
+    let upgrade = pr_upgrade_root(&events);
+    if !grasp_only {
+        let chain = get_pr_tip_event_or_most_recent_patch_with_ancestors(events)?;
+        return Ok((chain, upgrade));
+    }
+    // Preserve patch-only roots so strict pushes can reject their branches,
+    // even when the patch chain cannot be parsed.
+    if proposal.kind != KIND_PULL_REQUEST && upgrade.is_none() {
+        return Ok((vec![], None));
+    }
+    let tip = crate::event_ordering::latest_event(
+        events
+            .iter()
+            .filter(|event| [KIND_PULL_REQUEST, KIND_PULL_REQUEST_UPDATE].contains(&event.kind)),
+    );
+    let tip = tip.context("proposal has no Git-backed PR or PR update")?;
+    Ok((vec![tip.clone()], upgrade))
+}
+
 pub async fn get_open_or_draft_proposals(
     git_repo: &Repo,
     repo_ref: &RepoRef,
@@ -168,27 +192,24 @@ pub async fn get_open_or_draft_proposals(
         // can recover the open/draft status of a patch that was closed because
         // it was upgraded to a PR (the PR revision-root carries the live status).
         let status = get_status(proposal, repo_ref, &statuses, &proposals_and_revisions);
-        if [Kind::GitStatusOpen, Kind::GitStatusDraft].contains(&status) {
-            if let Ok(commits_events) = get_all_proposal_patch_pr_pr_update_events_from_cache(
-                git_repo_path,
-                repo_ref,
-                &proposal.id,
-            )
-            .await
-            {
-                if let Ok(most_recent_proposal_patch_chain) =
-                    get_pr_tip_event_or_most_recent_patch_with_ancestors(commits_events.clone())
-                {
-                    open_or_draft_proposals.insert(
-                        proposal.id,
-                        (
-                            proposal.clone(),
-                            most_recent_proposal_patch_chain,
-                            pr_upgrade_root(&commits_events),
-                        ),
-                    );
-                }
-            }
+        if ![Kind::GitStatusOpen, Kind::GitStatusDraft].contains(&status) {
+            continue;
+        }
+        let Ok(events) = get_all_proposal_patch_pr_pr_update_events_from_cache(
+            git_repo_path,
+            repo_ref,
+            &proposal.id,
+        )
+        .await
+        else {
+            continue;
+        };
+        let Ok((chain, upgrade)) = proposal_history(repo_ref.is_grasp_only(), proposal, events)
+        else {
+            continue;
+        };
+        if !chain.is_empty() {
+            open_or_draft_proposals.insert(proposal.id, (proposal.clone(), chain, upgrade));
         }
     }
     Ok(open_or_draft_proposals)
@@ -220,17 +241,10 @@ pub async fn get_all_proposals(
         )
         .await
         {
-            if let Ok(most_recent_proposal_patch_chain) =
-                get_pr_tip_event_or_most_recent_patch_with_ancestors(commits_events.clone())
+            if let Ok((chain, upgrade)) =
+                proposal_history(repo_ref.is_grasp_only(), &proposal, commits_events)
             {
-                all_proposals.insert(
-                    proposal.id,
-                    (
-                        proposal,
-                        most_recent_proposal_patch_chain,
-                        pr_upgrade_root(&commits_events),
-                    ),
-                );
+                all_proposals.insert(proposal.id, (proposal, chain, upgrade));
             }
         }
     }
@@ -274,9 +288,12 @@ pub fn find_proposal_and_patches_by_branch_name<'a>(
     proposals: &'a HashMap<EventId, (Event, Vec<Event>, Option<Event>)>,
     current_user: Option<&PublicKey>,
 ) -> Option<(&'a EventId, &'a (Event, Vec<Event>, Option<Event>))> {
-    proposals.iter().find(|(_, (proposal, _, _))| {
-        is_event_proposal_root_for_branch(proposal, refstr, current_user).unwrap_or(false)
-    })
+    proposals
+        .iter()
+        .filter(|(_, (proposal, _, _))| {
+            is_event_proposal_root_for_branch(proposal, refstr, current_user).unwrap_or(false)
+        })
+        .min_by_key(|(_, (_, chain, _))| chain.is_empty())
 }
 
 pub fn join_with_and<T: ToString>(items: &[T]) -> String {
@@ -612,6 +629,69 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
+
+    #[test]
+    fn grasp_proposal_history_ignores_patches_after_a_pr_upgrade() {
+        use nostr::prelude::{EventBuilder, Keys, Tag, Timestamp, event::FinalizeEvent};
+
+        let keys = Keys::generate();
+        let event = |kind, time, tags: Vec<Tag>| {
+            EventBuilder::new(kind, "")
+                .custom_created_at(Timestamp::from_secs(time))
+                .tags(tags)
+                .finalize(&keys)
+                .unwrap()
+        };
+        let root = event(Kind::GitPatch, 1, vec![]);
+        let upgrade = event(KIND_PULL_REQUEST, 2, vec![Tag::event(root.id)]);
+        let update = event(
+            KIND_PULL_REQUEST_UPDATE,
+            3,
+            vec![Tag::parse(["E", &upgrade.id.to_hex()]).unwrap()],
+        );
+        let patch = event(Kind::GitPatch, 4, vec![Tag::event(root.id)]);
+        let events = vec![root.clone(), upgrade.clone(), update.clone(), patch.clone()];
+        let (chain, upgrade_root) = proposal_history(true, &root, events.clone()).unwrap();
+        assert_eq!(chain, [update]);
+        assert!(proposal_history(true, &upgrade, vec![]).is_err());
+        assert_eq!(upgrade_root, Some(upgrade));
+        assert_eq!(
+            proposal_history(false, &root, events).unwrap().0.first(),
+            Some(&patch)
+        );
+        assert_eq!(
+            proposal_history(true, &root, vec![]).unwrap(),
+            (vec![], None)
+        );
+    }
+
+    #[test]
+    fn grasp_proposal_branch_prefers_a_pr_over_a_hidden_patch_with_the_same_name() {
+        use nostr::prelude::{EventBuilder, Keys, Tag, event::FinalizeEvent};
+
+        let keys = Keys::generate();
+        let name = Tag::parse(["branch-name", "shared"]).unwrap();
+        let patch = EventBuilder::new(Kind::GitPatch, "[PATCH] older")
+            .tags([name.clone(), Tag::parse(["t", "root"]).unwrap()])
+            .finalize(&keys)
+            .unwrap();
+        let pr = EventBuilder::new(KIND_PULL_REQUEST, "")
+            .tags([name])
+            .finalize(&keys)
+            .unwrap();
+        let mut proposals = HashMap::from([(patch.id, (patch.clone(), Vec::new(), None))]);
+        let find = |proposals: &HashMap<_, _>| {
+            find_proposal_and_patches_by_branch_name(
+                "pr/shared",
+                proposals,
+                Some(&keys.public_key()),
+            )
+            .map(|(id, _)| *id)
+        };
+        assert_eq!(find(&proposals), Some(patch.id));
+        proposals.insert(pr.id, (pr.clone(), vec![pr.clone()], None));
+        assert_eq!(find(&proposals), Some(pr.id));
+    }
 
     mod resolve_repo_relative_path {
         use super::*;

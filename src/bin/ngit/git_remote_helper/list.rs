@@ -135,7 +135,9 @@ pub async fn run_list(
         state
     };
 
-    state.retain(|k, _| !k.starts_with("refs/heads/pr/"));
+    state.retain(|k, _| {
+        !(k.starts_with("refs/heads/pr/") || repo_ref.is_grasp_only() && k.starts_with("refs/pr/"))
+    });
     let auto_pr_branches = auto_pr_branches_enabled(git_repo)?;
 
     state.extend(
@@ -236,10 +238,9 @@ async fn get_open_and_draft_proposals_state(
             )
             .is_ok_and(|names| !names.is_empty())
         });
-
-        if open_and_draft_proposals.is_empty() {
-            return Ok(HashMap::new());
-        }
+    }
+    if open_and_draft_proposals.is_empty() && (repo_ref.is_grasp_only() || !auto_pr_branches) {
+        return Ok(HashMap::new());
     }
 
     // In v2 this reconstruction ran for every open patch proposal during clone, so
@@ -382,7 +383,7 @@ async fn get_open_and_draft_proposals_state(
                         );
                 }
             }
-        } else {
+        } else if !repo_ref.is_grasp_only() {
             match make_commits_for_proposal(git_repo, repo_ref, &events_to_apply) {
                 Ok(tip) => {
                     for name in &branch_names {
@@ -480,19 +481,22 @@ async fn get_all_proposals_state(
     let all_proposals = get_all_proposals(git_repo, repo_ref).await?;
     let current_user = get_curent_user(git_repo)?;
     for (proposal, events_to_apply, _) in all_proposals.values() {
-        if let Ok(branch_name) = proposal_branch_name(proposal, current_user.as_ref()) {
-            if let Some(pr_or_pr_update) = events_to_apply
-                .iter()
-                .find(|e| e.kind.eq(&KIND_PULL_REQUEST) || e.kind.eq(&KIND_PULL_REQUEST_UPDATE))
-            {
-                if let Ok(tip) = tag_value(pr_or_pr_update, "c") {
-                    state.insert(format!("refs/{branch_name}"), tip.clone());
-                    state.insert(format!("refs/pr/{}/head", proposal.id), tip);
-                }
-            } else if let Ok(tip) = make_commits_for_proposal(git_repo, repo_ref, events_to_apply) {
-                state.insert(format!("refs/{branch_name}"), tip.clone());
-                state.insert(format!("refs/pr/{}/head", proposal.id), tip);
-            }
+        let Ok(branch_name) = proposal_branch_name(proposal, current_user.as_ref()) else {
+            continue;
+        };
+        let tip = if let Some(pr) = events_to_apply
+            .iter()
+            .find(|e| e.kind == KIND_PULL_REQUEST || e.kind == KIND_PULL_REQUEST_UPDATE)
+        {
+            tag_value(pr, "c")
+        } else if repo_ref.is_grasp_only() {
+            continue;
+        } else {
+            make_commits_for_proposal(git_repo, repo_ref, events_to_apply)
+        };
+        if let Ok(tip) = tip {
+            state.insert(format!("refs/{branch_name}"), tip.clone());
+            state.insert(format!("refs/pr/{}/head", proposal.id), tip);
         }
     }
     Ok(state)

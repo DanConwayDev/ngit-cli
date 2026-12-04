@@ -13,8 +13,8 @@ nostr:// URLs and cloning:
   Experiment with `git clone grasp://ngit.dev/ngit.git`. The grasp:// scheme
   accepts the same repository addresses. Git uses only advertised Grasp HTTP(S)
   clone URLs paired with a repository relay. Private hosts can use Nostr auth.
-  Use nostr:// for ordinary mirrors or Git credentials. Patch proposals still
-  work with both schemes.
+  Proposal branches use Git-backed PRs, including threads upgraded to PRs.
+  Use nostr:// for patch proposals, ordinary mirrors or Git credentials.
 
   A relay hint skips discovery. Open and draft PRs are not fetched as
   branches unless `nostr.auto-pr-branches` is true;

@@ -563,6 +563,27 @@ async fn capture_snapshot() -> Result<Snapshot> {
     // true because the amended commit's patch exceeds 64 KiB.  This
     // routes through the PR-emission arm: one `KIND_PULL_REQUEST` event,
     // no new `Kind::GitPatch` events.
+    let grasp_url = published.clone_url.replacen("nostr://", "grasp://", 1);
+    let refused = maintainer_clone
+        .nostr_push_expecting_failure([
+            "-f",
+            &grasp_url,
+            "main:refs/tags/mixed-batch",
+            &remote_branch,
+        ])
+        .await?;
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("use a nostr:// remote"));
+    // Rejecting the patch must still let Git publish the independent tag.
+    maintainer_clone
+        .git_ok(
+            ["fetch", "--no-tags", &grasp_url, "refs/tags/mixed-batch"],
+            "fetch the tag accepted in the mixed push",
+        )
+        .await?;
+    assert_eq!(
+        maintainer_clone.rev_parse("FETCH_HEAD").await?,
+        published.initial_oid
+    );
     maintainer_clone
         .nostr_push(["-f", "origin", &remote_branch])
         .await
@@ -632,9 +653,15 @@ async fn capture_snapshot() -> Result<Snapshot> {
         .context("rev-parse HEAD after follow-up commit")?;
 
     maintainer_clone
+        .git_ok(
+            ["remote", "set-url", "origin", &grasp_url],
+            "switch upgraded proposal to grasp://",
+        )
+        .await?;
+    maintainer_clone
         .nostr_push(["origin", &remote_branch])
         .await
-        .context("nostr_push of follow-up commit (post-upgrade) failed")?;
+        .context("grasp:// push of follow-up commit (post-upgrade) failed")?;
 
     let pr_update_event = find_pr_ref(
         &harness,

@@ -11,8 +11,8 @@ To try the experimental `grasp://` scheme, run `git clone grasp://ngit.dev/ngit.
 It accepts the same repository addresses as `nostr://`. Git uses only advertised
 Grasp HTTP(S) clone URLs paired with a repository relay. Public repositories
 use anonymous HTTP(S), and private repositories can use Nostr authentication.
-Use `nostr://` for ordinary Git mirrors or Git credentials. Patch proposals
-are still supported while the Grasp specification evolves.
+Proposal branches use Git-backed PRs, including patch threads already upgraded
+to PRs. Use `nostr://` for patch proposals, ordinary Git mirrors or Git credentials.
 
 browse [gitworkshop.dev/repos](https://gitworkshop.dev/repos) to find nostr repositories.
 
