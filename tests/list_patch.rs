@@ -178,9 +178,26 @@ async fn enabling_auto_pr_branches_lists_open_patch_proposals() -> Result<()> {
     )
     .await?;
 
+    let prs = harness.publish_three_open_proposals(&published).await?;
     let ls = ls_remote(&test_repo, "origin").await?;
     let grasp_url = published.clone_url.replacen("nostr://", "grasp://", 1);
-    assert_eq!(ls_remote(&test_repo, &grasp_url).await?.refs, ls.refs);
+    let strict = ls_remote(&test_repo, &grasp_url).await?;
+    assert_eq!(
+        strict.refs.get("refs/heads/main"),
+        Some(&published.initial_oid)
+    );
+    for pr in prs {
+        let hex = pr.event_id.to_hex();
+        let branch = format!("pr/{}({})", pr.branch_name, &hex[..8]);
+        for name in [
+            format!("refs/heads/{branch}"),
+            format!("refs/{branch}"),
+            format!("refs/pr/{hex}/head"),
+        ] {
+            assert_eq!(strict.refs.get(&name), Some(&pr.tip), "{name}");
+            assert_eq!(ls.refs.get(&name), Some(&pr.tip), "{name}");
+        }
+    }
 
     for (idx, s) in series.iter().enumerate() {
         let long = expected_long_branch(s)?;
@@ -194,6 +211,7 @@ async fn enabling_auto_pr_branches_lists_open_patch_proposals() -> Result<()> {
         .collect();
 
         for (ref_name, want_oid) in expected {
+            assert!(!strict.refs.contains_key(&ref_name), "{ref_name}");
             let got = ls.refs.get(&ref_name).cloned();
             assert_eq!(
                 got.as_deref(),

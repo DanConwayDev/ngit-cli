@@ -11,8 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Add experimental `grasp://` Git remotes. Git uses only the repository’s
   advertised Grasp HTTP(S) endpoints, with anonymous access or Nostr
-  authentication. Use `nostr://` for ordinary mirrors or Git credentials.
-  Patch proposals are still supported.
+  authentication. Proposal branches use Git-backed PRs. Use `nostr://`
+  for patch proposals, ordinary mirrors or Git credentials.
 - Follow a commit or PR through CI with `ngit ci watch <target>`. After
   `ci trigger` or `ci rerun`, ngit prints the watch command for that
   repository and commit. Use `ci status` for a snapshot or keep using

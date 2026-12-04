@@ -803,15 +803,22 @@ async fn process_proposal_refspecs(
         if let Some((_, (proposal, patches, pr_upgrade_root))) =
             find_proposal_and_patches_by_branch_name(to, &all_proposals, Some(&current_user))
         {
-            if proposal_options.target_branch.is_some() {
-                bail!("target-branch can only be set when opening a new PR");
-            }
             // After a patch→PR upgrade, pr_upgrade_root is the KIND_PULL_REQUEST
             // event that should be referenced as the root of any subsequent PR
             // updates (its E tag).  For normal PRs (proposal is already PR kind)
             // and plain patch threads there is no pr_upgrade_root so we fall back
             // to the proposal event itself.
             let effective_root: &Event = pr_upgrade_root.as_ref().unwrap_or(proposal);
+            if repo_ref.is_grasp_only() && effective_root.kind != KIND_PULL_REQUEST {
+                println!(
+                    "error {to} cannot update a patch proposal through grasp://; use a nostr:// remote"
+                );
+                rejected_proposal_refspecs.push(refspec.clone());
+                continue;
+            }
+            if proposal_options.target_branch.is_some() {
+                bail!("target-branch can only be set when opening a new PR");
+            }
             let inherited_target = tag_value(effective_root, "b").ok();
             let target_tips = if let Some(branch) = &inherited_target {
                 vec![resolve_target_branch_tip(git_repo, branch)?]
@@ -1102,15 +1109,16 @@ async fn generate_patches_or_pr_event_or_pr_updates(
     ordering_reference: Option<&Event>,
 ) -> Result<ProposalPushResult> {
     let parent_is_pr = root_proposal.is_some_and(|proposal| proposal.kind.eq(&KIND_PULL_REQUEST));
-    let commits_too_big = git_repo.are_commits_too_big_for_patches(ahead);
-    let has_submodules = git_repo.do_commits_contain_submodules(ahead);
-    let repo_has_grasp_server = repo_ref.is_grasp_only() || !repo_ref.grasp_servers().is_empty();
-    let use_pr = parent_is_pr
+    let grasp_only = repo_ref.is_grasp_only();
+    let commits_too_big = !grasp_only && git_repo.are_commits_too_big_for_patches(ahead);
+    let has_submodules = !grasp_only && git_repo.do_commits_contain_submodules(ahead);
+    let use_pr = grasp_only
+        || parent_is_pr
         || commits_too_big
         || has_submodules
         || proposal_metadata.target_branch.is_some()
         || proposal_metadata.explicit_base.is_some()
-        || (root_proposal.is_none() && repo_has_grasp_server);
+        || (root_proposal.is_none() && !repo_ref.grasp_servers().is_empty());
 
     if use_pr {
         let tip = ahead.last().context("no commits")?; // ahead is oldest first (callers reverse it)
@@ -1572,6 +1580,18 @@ struct MergeStatusContext<'a> {
     declared_default_branch: Option<&'a str>,
 }
 
+async fn proposal_events_for_merge(git_repo: &Repo, repo_ref: &RepoRef) -> Result<Vec<Event>> {
+    let mut kinds = vec![KIND_PULL_REQUEST, KIND_PULL_REQUEST_UPDATE];
+    if !repo_ref.is_grasp_only() {
+        kinds.push(Kind::GitPatch);
+    }
+    get_events_from_local_cache(
+        git_repo.get_path()?,
+        vec![nostr::prelude::Filter::default().kinds(kinds)],
+    )
+    .await
+}
+
 async fn get_merged_status_events(
     term: &console::Term,
     refspecs_to_git_server: &[String],
@@ -1627,17 +1647,7 @@ async fn get_merged_status_events(
             let (ahead, _) =
                 git_repo.get_commits_ahead_behind(&tip_of_remote_branch, &tip_of_pushed_branch)?;
 
-            let commit_events = get_events_from_local_cache(
-                git_repo.get_path()?,
-                vec![
-                    nostr::prelude::Filter::default().kind(nostr::prelude::Kind::GitPatch),
-                    nostr::prelude::Filter::default().kind(KIND_PULL_REQUEST),
-                    nostr::prelude::Filter::default().kind(KIND_PULL_REQUEST_UPDATE),
-                    // TODO: limit by repo_ref
-                ],
-            )
-            .await?;
-
+            let commit_events = proposal_events_for_merge(git_repo, repo_ref).await?;
             let mut merged_proposals_info =
                 get_merged_proposals_info(git_repo, &ahead, &commit_events).await?;
             merged_proposals_info.retain(|proposal_id, _| {
@@ -1723,15 +1733,7 @@ async fn get_issue_resolution_status_events(
 
     let signer_pubkey = signer.get_public_key().await?;
     let empty_pr_roots: Vec<Event> = vec![];
-    let proposal_events = get_events_from_local_cache(
-        git_repo.get_path()?,
-        vec![
-            nostr::prelude::Filter::default().kind(nostr::prelude::Kind::GitPatch),
-            nostr::prelude::Filter::default().kind(KIND_PULL_REQUEST),
-            nostr::prelude::Filter::default().kind(KIND_PULL_REQUEST_UPDATE),
-        ],
-    )
-    .await?;
+    let proposal_events = proposal_events_for_merge(git_repo, repo_ref).await?;
     let mut events = vec![];
     let mut queued_issue_ids: HashSet<EventId> = HashSet::new();
 

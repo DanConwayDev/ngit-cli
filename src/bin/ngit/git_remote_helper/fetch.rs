@@ -29,7 +29,7 @@ pub async fn run_fetch(
 
     let oids_from_state = fetch_batch
         .iter()
-        .filter(|(refstr, _)| !refstr.contains("refs/heads/pr/"))
+        .filter(|(refstr, _)| repo_ref.is_grasp_only() || !refstr.contains("refs/heads/pr/"))
         .map(|(_, oid)| oid.clone())
         .collect::<Vec<String>>();
 
@@ -87,10 +87,10 @@ pub async fn run_fetch(
         );
     }
 
-    fetch_batch.retain(|refstr, _| refstr.contains("refs/heads/pr/"));
-
-    fetch_open_or_draft_proposals_from_patches(git_repo, &term, repo_ref, &fetch_batch).await?;
-    // TODO fetch_open_or_draft_proposals just needs to do it for patches
+    if !repo_ref.is_grasp_only() {
+        fetch_batch.retain(|refstr, _| refstr.contains("refs/heads/pr/"));
+        fetch_open_or_draft_proposals_from_patches(git_repo, &term, repo_ref, &fetch_batch).await?;
+    }
     term.flush()?;
     println!();
     Ok(())
