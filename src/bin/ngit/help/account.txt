@@ -41,7 +41,9 @@ Local signer socket (NIP-5F):
   ngit holding a key. It has no default account: log ngit in, and the
   signer asks you to pick an account. ngit saves that npub as the login and
   names it in every request; the signer remembers ngit by a client secret
-  ngit keeps in a user-only file.
+  ngit keeps in a user-only file. Creating or reactivating a global
+  socket login checks the global socket. --local and --no-activate honor
+  the repository's socket override.
 
     # log in; the npub you pick becomes the default login
     ngit account login --socket

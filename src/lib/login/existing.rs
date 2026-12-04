@@ -29,7 +29,7 @@ use crate::{
     },
     output_mode::TransientLine,
     remote_signer::NostrConnect,
-    signer_socket::{self, SocketLogin, SocketLoginNeeded, SocketProbe, SocketSigner},
+    signer_socket::{self, SocketLogin, SocketProbe, SocketSigner},
 };
 
 #[derive(Debug)]
@@ -771,12 +771,52 @@ pub async fn resolve_selection_with_probe(
     allow_profile_name: bool,
     probe: &mut SocketProbe,
 ) -> Result<ResolvedSelection> {
+    resolve_selection_at_scope(
+        git_repo,
+        git_repo,
+        selector,
+        password,
+        allow_profile_name,
+        probe,
+    )
+    .await
+}
+
+/// Resolve credentials in the current repository, probing socket accounts in
+/// the scope where the login will be saved. The caller completes any socket
+/// login after validating its profile and storage policy.
+pub async fn prepare_login_selection(
+    git_repo: &Option<&Repo>,
+    socket_scope: &Option<&Repo>,
+    selector: &str,
+    password: &Option<String>,
+    allow_profile_name: bool,
+) -> Result<ResolvedSelection> {
+    resolve_selection_at_scope(
+        git_repo,
+        socket_scope,
+        selector,
+        password,
+        allow_profile_name,
+        &mut SocketProbe::deferred_login(),
+    )
+    .await
+}
+
+async fn resolve_selection_at_scope(
+    git_repo: &Option<&Repo>,
+    socket_scope: &Option<&Repo>,
+    selector: &str,
+    password: &Option<String>,
+    allow_profile_name: bool,
+    probe: &mut SocketProbe,
+) -> Result<ResolvedSelection> {
     // Set when the socket says ngit isn't logged in to this npub there. An
     // explicit selection may then log in, if no saved credential has it.
     let mut socket_for_login = None;
     if selector.starts_with("npub1") {
         let account = PublicKey::parse(selector).context("--signer contains an invalid npub")?;
-        if let Some(path) = signer_socket::socket_path(git_repo)? {
+        if let Some(path) = signer_socket::socket_path(socket_scope)? {
             match probe.check(path.clone(), Some(account)).await {
                 Ok(()) => {
                     let signer_info = SignerInfo::Socket {
@@ -806,7 +846,7 @@ pub async fn resolve_selection_with_probe(
             let signer_info = if target.credential.as_deref()
                 == Some(credential_store::SOCKET_BINDING)
             {
-                let path = signer_socket::socket_path(git_repo)?.context("this profile requires a local signer socket; enable nostr.signer-socket and start your signer application")?;
+                let path = signer_socket::socket_path(socket_scope)?.context("this profile requires a local signer socket; enable nostr.signer-socket and start your signer application")?;
                 if probe.is_inventory() {
                     probe
                         .check(path.clone(), Some(PublicKey::parse(&target.npub)?))
@@ -835,9 +875,13 @@ pub async fn resolve_selection_with_probe(
                 // Explicitly asked for, so log in; the user must pick this npub.
                 let account = PublicKey::parse(&target.npub)?;
                 if probe.login() == SocketLogin::Deferred {
-                    return Err(SocketLoginNeeded { path, account }.into());
+                    SignerInfo::Socket {
+                        path,
+                        npub: target.npub.clone(),
+                    }
+                } else {
+                    socket_login(path, Some(account)).await?
                 }
-                socket_login(path, Some(account)).await?
             } else if socket_for_login.is_some() {
                 bail!(
                     "selected signer {} is not available in the OS credential store, credentials.json, or git config, and {}",

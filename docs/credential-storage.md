@@ -245,7 +245,10 @@ An npub selects an identity; a named profile selects a saved backend.
 in to that account there, and ngit's stored credentials otherwise. When there
 are none, `--signer <npub>` asks the signer to log in and fails unless the
 user picks that npub; `account login <npub>` does the same once its other
-checks pass. Nothing else asks the signer to log in: account inventory and
+checks pass. When activating a socket profile or npub globally, ngit checks
+the global socket even if the current repository uses a different signer.
+A repository login or profile-only login uses the repository's endpoint.
+Nothing else asks the signer to log in: account inventory and
 status lookups such as `skill status` only `ping`. Locked signers and other
 socket errors fail without changing backend. Explicit nsec/bunker credentials and ordinary profiles
 retain their existing backend, even when the socket holds the same identity.

@@ -22,7 +22,7 @@ use tokio::time::timeout;
 pub use unsupported::{SocketSigner, disconnect, ping};
 #[cfg(unix)]
 use {
-    crate::git::{RepoActions, get_git_config_item_global},
+    crate::git::{RepoActions, get_git_config_item_global, get_git_config_item_system},
     anyhow::{Context, bail},
     nostr::prelude::{Event, ToBech32, UnsignedEvent},
     serde_json::{Value, json},
@@ -73,10 +73,14 @@ pub fn socket_path(git_repo: &Option<&Repo>) -> Result<Option<PathBuf>> {
 /// isolated socket, never the default or one from the environment.
 #[cfg(unix)]
 pub fn socket_location(git_repo: &Option<&Repo>) -> Result<Option<PathBuf>> {
+    const KEY: &str = "nostr.signer-socket";
     let configured = match git_repo {
-        Some(repo) => repo.get_git_config_item("nostr.signer-socket", None),
-        None => get_git_config_item_global(git_repo, "nostr.signer-socket"),
-    }?;
+        Some(repo) => repo.get_git_config_item(KEY, None)?,
+        None => match get_git_config_item_global(git_repo, KEY)? {
+            Some(value) => Some(value),
+            None => get_git_config_item_system(KEY)?,
+        },
+    };
     let path = match configured.as_deref().map(str::trim) {
         Some("false" | "no" | "off" | "0" | "") => return Ok(None),
         Some(path) => expand_home(path),
@@ -126,25 +130,10 @@ pub enum SocketLogin {
     Never,
     /// Log in during selection, as a command about to sign.
     Now,
-    /// Fail with [`SocketLoginNeeded`], so the caller can finish its own
-    /// checks before asking the signer.
+    /// Return the socket account for the login command to authorize after
+    /// its local checks.
     Deferred,
 }
-
-/// Selection needs a socket login that the caller deferred.
-#[derive(Debug)]
-pub struct SocketLoginNeeded {
-    pub path: PathBuf,
-    pub account: PublicKey,
-}
-
-impl std::fmt::Display for SocketLoginNeeded {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{} needs a login to the local signer", self.account)
-    }
-}
-
-impl std::error::Error for SocketLoginNeeded {}
 
 type ProbeResult = Result<(), (bool, String)>;
 

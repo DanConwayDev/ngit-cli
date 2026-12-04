@@ -76,13 +76,14 @@ pub async fn launch(args: &SubCommandArgs, signer: SignerParams<'_>) -> Result<(
         .as_deref()
         .or(args.account.as_deref())
         .or(command_selector);
+    let target_scope = if args.global { None } else { repo.as_ref() };
     let target = if let Some(selector) = selector {
         Some(
             if args.profile.is_none() && credential_store::parse_pointer(selector) == Some(selector)
             {
                 credential_store::account_entries(selector)?
             } else {
-                target_entries(repo.as_ref(), selector, args.profile.is_none()).await?
+                target_entries(target_scope, selector, args.profile.is_none()).await?
             },
         )
     } else {
@@ -147,7 +148,7 @@ pub async fn launch(args: &SubCommandArgs, signer: SignerParams<'_>) -> Result<(
         return list_saved_profiles().await;
     }
     if let Some(selector) = selector.filter(|_| !args.keep_credentials) {
-        socket_accounts.extend(target_socket_account(repo.as_ref(), selector).await?);
+        socket_accounts.extend(target_socket_account(target_scope, selector).await?);
     }
     apply_logout(args, &selected_scopes, &entries)?;
     if !args.keep_credentials {
@@ -166,7 +167,7 @@ struct SocketAccount {
 }
 
 /// The socket login an explicitly named profile or account may hold, judged
-/// in this repository's context.
+/// in the requested logout scope.
 async fn target_socket_account(
     repo: Option<&Repo>,
     selector: &str,

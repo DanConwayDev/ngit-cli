@@ -8,11 +8,10 @@ use ngit::{
     login::{
         SignerInfo, SignerInfoSource, credential_store,
         existing::{
-            configured_alias_names, load_existing_login, resolve_selection_with_probe,
+            configured_alias_names, load_existing_login, prepare_login_selection,
             resolve_selector_npub, selected_alias, socket_login,
         },
     },
-    signer_socket::{SocketLoginNeeded, SocketProbe},
 };
 use nostr::prelude::{FromBech32, Keys, NostrConnectUri, PublicKey, ToBech32};
 
@@ -126,9 +125,8 @@ pub async fn launch(command_args: &SubCommandArgs, signer: SignerParams<'_>) -> 
         .transpose()?;
     // A socket login is a grant in the signer: it comes last, after every
     // local check and the choice to keep the current login.
-    let mut socket_request = if command_args.socket {
-        let repo = discover_login_repo(command_args.local)?;
-        let account = command_args
+    let requested_account = if command_args.socket {
+        command_args
             .account
             .as_deref()
             .map(|npub| {
@@ -138,9 +136,7 @@ pub async fn launch(command_args: &SubCommandArgs, signer: SignerParams<'_>) -> 
                 );
                 PublicKey::parse(npub).map_err(anyhow::Error::from)
             })
-            .transpose()?;
-        let path = ngit::signer_socket::socket_path(&repo.as_ref())?.context("local signer socket is disabled or unavailable; check nostr.signer-socket and start your signer application")?;
-        Some((path, account))
+            .transpose()?
     } else {
         None
     };
@@ -154,7 +150,7 @@ pub async fn launch(command_args: &SubCommandArgs, signer: SignerParams<'_>) -> 
     // mode
     if Interactor::is_non_interactive()
         && signer_info.is_none()
-        && socket_request.is_none()
+        && !command_args.socket
         && command_args.bunker_url.is_none()
         && !command_args.nostrconnect
         && alias.is_none()
@@ -170,33 +166,56 @@ pub async fn launch(command_args: &SubCommandArgs, signer: SignerParams<'_>) -> 
         "--no-activate requires auto or file secret storage; use --secret-storage auto"
     );
 
-    let (mut signer_for_login, selected_by, selected_alias) = match resolve_login_selection(
+    let selector = match signer_info {
+        Some(SignerInfo::Selection { selector }) => Some(selector.as_str()),
+        _ => None,
+    };
+    let target = if command_args.no_activate {
+        LoginTarget::ProfileOnly
+    } else {
+        let (proceed, local) = if command_args.nostrconnect {
+            (true, command_args.local)
+        } else {
+            choose_login_scope(
+                git_repo.as_ref(),
+                command_args.local,
+                alias
+                    .as_deref()
+                    .or(selector.filter(|s| !s.starts_with("npub1"))),
+                selector.is_none(),
+            )
+            .await?
+        };
+        if !proceed {
+            return Ok(());
+        }
+        if local {
+            LoginTarget::Local
+        } else {
+            LoginTarget::Global
+        }
+    };
+    let socket_scope = if target == LoginTarget::Global && std::env::var("NGITTEST").is_err() {
+        None
+    } else {
+        git_repo.as_ref()
+    };
+    let (mut signer_for_login, selected_by, selected_alias) = resolve_login_selection(
         git_repo.as_ref(),
+        socket_scope,
         signer_info,
         signer.password.as_ref(),
         alias.as_deref(),
         command_args.bunker_url.is_some() || command_args.nostrconnect || command_args.socket,
         !Interactor::is_non_interactive(),
     )
-    .await
-    {
-        Ok(resolved) => resolved,
-        // An npub only the socket can sign for: log in to it later.
-        Err(error) => match error.downcast::<SocketLoginNeeded>() {
-            Ok(needed) => {
-                let npub = needed.account.to_bech32()?;
-                socket_request = Some((needed.path, Some(needed.account)));
-                (None, Some(npub), None)
-            }
-            Err(error) => return Err(error),
-        },
-    };
+    .await?;
     anyhow::ensure!(
         command_args.signer_relays.is_empty()
             || command_args.nostrconnect
             || (!Interactor::is_non_interactive()
                 && signer_info.is_none()
-                && socket_request.is_none()
+                && !command_args.socket
                 && command_args.bunker_url.is_none()),
         "--signer-relay is only used for new nostrconnect pairing; it cannot change a saved connection. Use `account login --nostrconnect --profile NAME --no-activate --signer-relay URL` to replace a profile without changing the default login. For --bunker-url, use the relays in the bunker URL"
     );
@@ -205,27 +224,35 @@ pub async fn launch(command_args: &SubCommandArgs, signer: SignerParams<'_>) -> 
         signer_for_login.as_ref(),
         command_args.bunker_url.as_deref(),
     )?;
-    if let Some((_, account)) = &mut socket_request {
+    let socket_request = if command_args.socket {
+        let path = ngit::signer_socket::socket_path(&socket_scope)?.context("local signer socket is disabled or unavailable; check nostr.signer-socket and start your signer application")?;
+        let mut account = requested_account;
+        if account.is_none() {
+            if let Some(alias) = login_alias {
+                if let Ok(target) = resolve_selector_npub(&git_repo.as_ref(), alias) {
+                    account = Some(PublicKey::parse(&target.npub)?);
+                }
+            }
+        }
+        validated_npub = account.map(|account| account.to_bech32()).transpose()?;
+        Some((path, account))
+    } else if let Some(SignerInfo::Socket { path, npub }) = &signer_for_login {
+        Some((path.clone(), Some(PublicKey::parse(npub)?)))
+    } else {
+        None
+    };
+    if let (Some(alias), Some(npub)) = (login_alias, validated_npub.as_deref()) {
+        credential_store::ensure_alias_available(alias, npub)?;
+    }
+    if let Some((path, account)) = socket_request {
         anyhow::ensure!(
             login_alias.is_none()
                 || credential_store::policy(&git_repo.as_ref())
                     != credential_store::SecretStorage::GitConfig,
             "socket profiles require auto or file storage for their public binding; use --secret-storage auto"
         );
-        // An existing profile keeps its identity, so the user must pick it.
-        if account.is_none() {
-            if let Some(alias) = login_alias {
-                if let Ok(target) = resolve_selector_npub(&git_repo.as_ref(), alias) {
-                    *account = Some(PublicKey::parse(&target.npub)?);
-                }
-            }
-        }
-        validated_npub = account.map(|account| account.to_bech32()).transpose()?;
+        signer_for_login = Some(socket_login(path, account).await?);
     }
-    if let (Some(alias), Some(npub)) = (login_alias, validated_npub.as_deref()) {
-        credential_store::ensure_alias_available(alias, npub)?;
-    }
-
     let client = if command_args.offline {
         None
     } else {
@@ -234,59 +261,36 @@ pub async fn launch(command_args: &SubCommandArgs, signer: SignerParams<'_>) -> 
         )))
     };
 
-    let (proceed, log_in_locally_only) = if command_args.nostrconnect || command_args.no_activate {
-        (true, command_args.local)
-    } else {
-        choose_login_scope(
-            git_repo.as_ref(),
-            command_args.local,
+    if command_args.nostrconnect {
+        login_with_nostrconnect(
+            &git_repo.as_ref(),
+            client.as_ref(),
+            target,
+            &command_args.signer_relays,
             login_alias,
-            selected_by.is_none(),
         )
-        .await?
-    };
-    if proceed {
-        if let Some((path, account)) = socket_request.take() {
-            signer_for_login = Some(socket_login(path, account).await?);
-        }
-        let target = if command_args.no_activate {
-            LoginTarget::ProfileOnly
-        } else if log_in_locally_only || command_args.local {
-            LoginTarget::Local
-        } else {
-            LoginTarget::Global
-        };
-        if command_args.nostrconnect {
-            login_with_nostrconnect(
-                &git_repo.as_ref(),
-                client.as_ref(),
-                target,
-                &command_args.signer_relays,
-                login_alias,
-            )
-            .await?;
-        } else if let Some(bunker_url) = &command_args.bunker_url {
-            login_with_bunker_url(
-                &git_repo.as_ref(),
-                client.as_ref(),
-                bunker_url,
-                target,
-                &command_args.signer_relays,
-                login_alias,
-            )
-            .await?;
-        } else {
-            fresh_login_or_signup(
-                &git_repo.as_ref(),
-                client.as_ref(),
-                signer_for_login,
-                target,
-                &command_args.signer_relays,
-                login_alias,
-                selected_by.as_deref(),
-            )
-            .await?;
-        }
+        .await?;
+    } else if let Some(bunker_url) = &command_args.bunker_url {
+        login_with_bunker_url(
+            &git_repo.as_ref(),
+            client.as_ref(),
+            bunker_url,
+            target,
+            &command_args.signer_relays,
+            login_alias,
+        )
+        .await?;
+    } else {
+        fresh_login_or_signup(
+            &git_repo.as_ref(),
+            client.as_ref(),
+            signer_for_login,
+            target,
+            &command_args.signer_relays,
+            login_alias,
+            selected_by.as_deref(),
+        )
+        .await?;
     }
 
     if !command_args.socket && ngit::signer_socket::socket_path(&git_repo.as_ref())?.is_some() {
@@ -440,6 +444,7 @@ fn validate_signer_before_switch(
 
 async fn resolve_login_selection(
     git_repo: Option<&Repo>,
+    socket_scope: Option<&Repo>,
     signer_info: Option<&SignerInfo>,
     password: Option<&String>,
     alias: Option<&str>,
@@ -471,12 +476,12 @@ async fn resolve_login_selection(
     // be in the Git-config scope that account switching is about to clear.
     // Mutable profile names are resolved once, here: only the canonical npub
     // (or a matched alias) is handed on for persistence.
-    let resolved = resolve_selection_with_probe(
+    let resolved = prepare_login_selection(
         &git_repo,
+        &socket_scope,
         selector,
         &password.cloned(),
         from_explicit_selector,
-        &mut SocketProbe::deferred_login(),
     )
     .await?;
     let selected_by = resolved.npub;

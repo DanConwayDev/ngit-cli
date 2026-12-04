@@ -25,6 +25,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   when its last selection here is removed, warning when the signer is
   unreachable or does not confirm revocation. A locked signer stops ordinary
   logout of a bare npub before ngit deletes a stored credential.
+  Global login, account reactivation, and logout use the global socket even
+  inside a repository with its own socket. Socket discovery honors both user
+  Git config files and system settings before the environment fallback.
   A removed profile's old Git alias no longer keeps its socket grant alive.
   `--signer <npub>` and `account login <npub>` ask the signer to log in when
   neither it nor stored credentials have the account; status and inventory

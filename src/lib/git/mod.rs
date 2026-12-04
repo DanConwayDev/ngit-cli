@@ -1657,7 +1657,7 @@ pub fn open_global_config() -> Result<git2::Config> {
     }
 }
 
-/// Open Git's user config scopes for reads made from a repository.
+/// Open Git's user config scopes in read precedence order.
 ///
 /// A repository-owned config evaluates path-sensitive conditional includes.
 /// When `GIT_CONFIG_GLOBAL` redirects the global file, reopen the repository
@@ -1666,24 +1666,21 @@ pub fn open_global_config() -> Result<git2::Config> {
 /// because they must target the configured global file itself, not one of its
 /// includes.
 pub(crate) fn open_global_configs_for_repo(git_repo: &Option<&Repo>) -> Result<Vec<git2::Config>> {
-    let Some(git_repo) = git_repo else {
-        return Ok(vec![open_global_config()?]);
-    };
-
-    let config = if global_config_override().is_none() {
-        git_repo
+    let config = match (git_repo, global_config_override()) {
+        (None, Some(path)) => return Ok(vec![open_config_file(&path)?]),
+        (None, None) => git2::Config::open_default().context("failed to open git config")?,
+        (Some(repo), None) => repo
             .git_repo
             .config()
-            .context("failed to open git config")?
-    } else {
-        git2::Repository::open_ext(
-            git_repo.git_repo.path(),
+            .context("failed to open git config")?,
+        (Some(repo), Some(_)) => git2::Repository::open_ext(
+            repo.git_repo.path(),
             git2::RepositoryOpenFlags::FROM_ENV,
             &[] as &[&std::ffi::OsStr],
         )
         .context("failed to reopen git repository with environment overrides")?
         .config()
-        .context("failed to open git config")?
+        .context("failed to open git config")?,
     };
 
     let mut user_configs = Vec::with_capacity(2);

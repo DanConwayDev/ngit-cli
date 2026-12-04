@@ -133,9 +133,13 @@ impl SocketState {
 
 impl Socket {
     async fn start(path: &Path) -> Result<Self> {
+        Self::start_with_keys(path, Keys::generate()).await
+    }
+
+    async fn start_with_keys(path: &Path, keys: Keys) -> Result<Self> {
         let listener = UnixListener::bind(path)?;
         let state = Arc::new(SocketState {
-            keys: Keys::generate(),
+            keys,
             other: Keys::generate(),
             pick_other: AtomicBool::new(false),
             secret: Mutex::new(None),
@@ -791,7 +795,61 @@ async fn logout_while_the_signer_is_locked_deletes_nothing() -> Result<()> {
 }
 
 #[tokio::test]
+async fn global_socket_login_honors_a_system_disable_before_the_environment() -> Result<()> {
+    let (harness, repo, socket) = fixture().await?;
+    let system = harness.home().join("system.gitconfig");
+    std::fs::write(&system, "[nostr]\n signer-socket = false\n")?;
+    let path = repo.dir().join("signer.sock");
+    let env = [
+        ("NGITTEST", None),
+        ("GIT_CONFIG_SYSTEM", system.to_str()),
+        ("GIT_CONFIG_NOSYSTEM", None),
+        ("NOSTR_SIGNER_SOCKET", path.to_str()),
+    ];
+    let output = run_with(&repo, &["account", "login", "--socket", "--offline"], &env).await?;
+    assert_eq!(socket.state.connections.load(Ordering::SeqCst), 0);
+    assert!(!output.status.success());
+    Ok(())
+}
+
+#[tokio::test]
+async fn global_socket_login_reads_both_user_git_configs() -> Result<()> {
+    let (harness, repo, socket) = fixture().await?;
+    let xdg = harness.home().join(".config/git/config");
+    std::fs::create_dir_all(xdg.parent().unwrap())?;
+    std::fs::write(&xdg, "[nostr]\n signer-socket = false\n")?;
+    let path = repo.dir().join("signer.sock");
+    repo.git_ok(
+        [
+            "config",
+            "--global",
+            "nostr.signer-socket",
+            path.to_str().unwrap(),
+        ],
+        "select the signer in ~/.gitconfig",
+    )
+    .await?;
+    let env = [
+        ("NGITTEST", None),
+        ("GIT_CONFIG_GLOBAL", None),
+        ("NOSTR_SIGNER_SOCKET", None),
+    ];
+    success(&run_with(&repo, &["account", "login", "--socket", "--offline"], &env).await?);
+    assert!(socket.state.logged_in(&socket.state.keys.public_key()));
+    Ok(())
+}
+
+#[tokio::test]
 async fn global_logout_disconnects_the_global_scopes_signer() -> Result<()> {
+    check_global_logout(&[]).await
+}
+
+#[tokio::test]
+async fn global_profile_logout_disconnects_only_the_global_scopes_signer() -> Result<()> {
+    check_global_logout(&["--profile", "desktop"]).await
+}
+
+async fn check_global_logout(profile_args: &[&str]) -> Result<()> {
     let (_harness, repo, local) = fixture().await?;
     let other_dir = tempfile::tempdir()?;
     let global_path = other_dir.path().join("signer.sock");
@@ -803,7 +861,7 @@ async fn global_logout_disconnects_the_global_scopes_signer() -> Result<()> {
         ("NOSTR_SIGNER_SOCKET", None),
         ("GIT_CONFIG_GLOBAL", Some(global_config.to_str().unwrap())),
     ];
-    // Log in globally through the global scope's socket.
+    // Keep the repository override active through both global operations.
     let git_global = |args: &[&str]| {
         let mut command = std::process::Command::new("git");
         command
@@ -813,30 +871,136 @@ async fn global_logout_disconnects_the_global_scopes_signer() -> Result<()> {
         assert!(command.status().unwrap().success());
     };
     git_global(&["nostr.signer-socket", global_path.to_str().unwrap()]);
-    repo.git_ok(
-        ["config", "--unset", "nostr.signer-socket"],
-        "use the global socket",
-    )
-    .await?;
-    success(&run_with(&repo, &["account", "login", "--socket", "--offline"], &env).await?);
+    let mut login = vec!["account", "login", "--socket", "--offline"];
+    login.extend_from_slice(profile_args);
+    success(&run_with(&repo, &login, &env).await?);
     let npub = global.state.keys.public_key().to_bech32()?;
     assert!(std::fs::read_to_string(&global_config)?.contains(&npub));
-    // This repository overrides the socket; the global login's account
-    // still lives in the global scope's signer.
-    repo.git_ok(
-        [
-            "config",
-            "nostr.signer-socket",
-            repo.dir().join("signer.sock").to_str().unwrap(),
-        ],
-        "override the socket here",
-    )
-    .await?;
-    success(&run_with(&repo, &["account", "logout", "--global", "--json"], &env).await?);
-    assert!(!std::fs::read_to_string(&global_config)?.contains(&npub));
+    assert_eq!(global.state.logins_asked.load(Ordering::SeqCst), 1);
+    assert_eq!(local.state.logins_asked.load(Ordering::SeqCst), 0);
+    let mut logout = vec!["account", "logout", "--global", "--json"];
+    logout.extend_from_slice(profile_args);
+    success(&run_with(&repo, &logout, &env).await?);
+    let selected = std::process::Command::new("git")
+        .args(["config", "--file"])
+        .arg(&global_config)
+        .args(["--get", "nostr.signer"])
+        .output()?;
+    assert_eq!(selected.status.code(), Some(1));
     assert_eq!(global.state.disconnects.load(Ordering::SeqCst), 1);
     assert_eq!(local.state.disconnects.load(Ordering::SeqCst), 0);
     assert!(!global.state.logged_in(&global.state.keys.public_key()));
+    Ok(())
+}
+
+#[tokio::test]
+async fn global_account_activation_uses_the_destination_socket_for_an_npub() -> Result<()> {
+    check_global_socket_activation(None).await
+}
+
+#[tokio::test]
+async fn global_account_activation_uses_the_destination_socket_for_a_profile() -> Result<()> {
+    check_global_socket_activation(Some("desktop")).await
+}
+
+async fn check_global_socket_activation(profile: Option<&str>) -> Result<()> {
+    let (_harness, repo, local) = fixture().await?;
+    let dir = tempfile::tempdir()?;
+    let global_path = dir.path().join("signer.sock");
+    let global = Socket::start_with_keys(&global_path, local.state.keys.clone()).await?;
+    let global_config = dir.path().join("gitconfig");
+    repo.git_ok(
+        [
+            "config",
+            "--file",
+            global_config.to_str().unwrap(),
+            "nostr.signer-socket",
+            global_path.to_str().unwrap(),
+        ],
+        "configure the global socket",
+    )
+    .await?;
+    let env = [
+        ("NGITTEST", None),
+        ("NOSTR_SIGNER_SOCKET", None),
+        ("GIT_CONFIG_GLOBAL", Some(global_config.to_str().unwrap())),
+    ];
+    let account = local.state.keys.public_key();
+    let npub = account.to_bech32()?;
+    let selector = profile.unwrap_or(&npub);
+    let mut setup = vec!["account", "login", "--socket", "--local", "--offline"];
+    if let Some(profile) = profile {
+        setup.extend(["--profile", profile]);
+    }
+    success(&run_with(&repo, &setup, &env).await?);
+    success(
+        &run_with(
+            &repo,
+            &["account", "logout", "--local", "--keep-credentials"],
+            &env,
+        )
+        .await?,
+    );
+    assert!(local.state.logged_in(&account));
+    assert!(!global.state.logged_in(&account));
+
+    // A saved profile can be activated elsewhere even while its previous
+    // socket is locked. The same npub on each socket has independent grants.
+    if profile.is_some() {
+        local.state.locked.store(true, Ordering::SeqCst);
+    }
+    success(&run_with(&repo, &["account", "login", selector, "--offline"], &env).await?);
+    assert!(global.state.logged_in(&account));
+    assert_eq!(global.state.logins_asked.load(Ordering::SeqCst), 1);
+    assert_eq!(local.state.logins_asked.load(Ordering::SeqCst), 1);
+    let selected = repo
+        .git([
+            "config",
+            "--file",
+            global_config.to_str().unwrap(),
+            "--get",
+            "nostr.signer",
+        ])
+        .output()
+        .await?;
+    assert!(selected.status.success());
+    assert_eq!(std::str::from_utf8(&selected.stdout)?.trim(), selector);
+
+    repo.git_ok(
+        ["config", "--unset", "nostr.signer-socket"],
+        "use only the global socket configuration",
+    )
+    .await?;
+    let whoami = ["account", "whoami", "--offline", "--json"];
+    let view = run_with(&repo, &whoami, &env).await?;
+    success(&view);
+    let state: Value = serde_json::from_slice(&view.stdout)?;
+    assert_eq!(state["socket"]["active"], true);
+    assert_eq!(state["socket"]["npub"], npub);
+
+    // Only the explicit login above may ask for a new grant. Once revoked,
+    // inventory and normal signing through the saved selector leave it revoked.
+    global.state.logins.lock().unwrap().clear();
+    let view = run_with(&repo, &whoami, &env).await?;
+    success(&view);
+    let state: Value = serde_json::from_slice(&view.stdout)?;
+    assert_eq!(state["socket"]["active"], false);
+    let signing = run_with(
+        &repo,
+        &[
+            "issue",
+            "create",
+            "--subject",
+            "revoked socket grant",
+            "--body",
+            "regression test",
+            "--json",
+        ],
+        &env,
+    )
+    .await?;
+    assert!(!signing.status.success());
+    assert_eq!(global.state.logins_asked.load(Ordering::SeqCst), 1);
     Ok(())
 }
 
