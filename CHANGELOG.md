@@ -22,8 +22,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a login, ngit no longer signs as the signer's active account. ngit keeps
   the client secret a signer gives it in a user-only file, checks saved
   socket logins without prompting, and logs out of an account in the signer
-  when its last selection here is removed, warning when the signer can't be
-  reached; a locked signer stops logout before it deletes anything.
+  when its last selection here is removed, warning when the signer is
+  unreachable or does not confirm revocation. A locked signer stops ordinary
+  logout of a bare npub before ngit deletes a stored credential.
+  A removed profile's old Git alias no longer keeps its socket grant alive.
   `--signer <npub>` and `account login <npub>` ask the signer to log in when
   neither it nor stored credentials have the account; status and inventory
   lookups never do. ngit

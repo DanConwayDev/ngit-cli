@@ -654,12 +654,21 @@ impl SocketReferences {
 }
 
 pub fn socket_account_references(git_repo: &Option<&Repo>) -> Result<SocketReferences> {
+    // A forgotten profile can still have an old Git alias. It cannot use a
+    // grant. Other lookup failures leave the reference unknown.
+    let retained = |selector: &str| match resolve_selector_npub(git_repo, selector) {
+        Ok(target) => Ok(Some(target)),
+        Err(error) if error.is::<credential_store::ForgottenProfile>() => Ok(None),
+        Err(error) => Err(error),
+    };
     let mut references = SocketReferences::default();
     for scope in selection_scopes(git_repo) {
         let Some(selector) = config_value(git_repo, scope, "nostr.signer")? else {
             continue;
         };
-        let target = resolve_selector_npub(git_repo, &selector)?;
+        let Some(target) = retained(&selector)? else {
+            continue;
+        };
         if !selector.starts_with("npub1")
             && target.credential.as_deref() != Some(credential_store::SOCKET_BINDING)
         {
@@ -679,7 +688,9 @@ pub fn socket_account_references(git_repo: &Option<&Repo>) -> Result<SocketRefer
         }
     }
     for alias in configured_alias_names(git_repo)? {
-        let target = resolve_selector_npub(git_repo, &alias)?;
+        let Some(target) = retained(&alias)? else {
+            continue;
+        };
         if target.credential.as_deref() == Some(credential_store::SOCKET_BINDING) {
             references.profiles.insert(PublicKey::parse(&target.npub)?);
         }

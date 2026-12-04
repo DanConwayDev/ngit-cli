@@ -39,6 +39,7 @@ struct SocketState {
     signed: AtomicUsize,
     logins_asked: AtomicUsize,
     disconnects: AtomicUsize,
+    refuse_disconnect: AtomicBool,
     connections: AtomicUsize,
     lock_after: AtomicUsize,
     stalled: AtomicBool,
@@ -91,6 +92,9 @@ impl SocketState {
             }
             "disconnect" => {
                 self.disconnects.fetch_add(1, Ordering::SeqCst);
+                if self.refuse_disconnect.load(Ordering::SeqCst) {
+                    return json!({"result": false});
+                }
                 if recognized {
                     self.logins
                         .lock()
@@ -140,6 +144,7 @@ impl Socket {
             signed: AtomicUsize::new(0),
             logins_asked: AtomicUsize::new(0),
             disconnects: AtomicUsize::new(0),
+            refuse_disconnect: AtomicBool::new(false),
             connections: AtomicUsize::new(0),
             lock_after: AtomicUsize::new(usize::MAX),
             stalled: AtomicBool::new(false),
@@ -926,6 +931,22 @@ async fn skill_status_never_asks_the_signer_to_log_in() -> Result<()> {
 }
 
 #[tokio::test]
+async fn logout_warns_when_the_signer_does_not_confirm_disconnect() -> Result<()> {
+    let (_harness, repo, socket) = fixture().await?;
+    run_ok(
+        &repo,
+        &["account", "login", "--local", "--socket", "--offline"],
+    )
+    .await?;
+    socket.state.refuse_disconnect.store(true, Ordering::SeqCst);
+    let output = run_ok(&repo, &["account", "logout", "--local"]).await?;
+    assert!(socket.state.logged_in(&socket.state.keys.public_key()));
+    assert!(repo.config("nostr.signer").await?.is_none());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("revoke"));
+    Ok(())
+}
+
+#[tokio::test]
 async fn logout_with_the_signer_gone_warns_that_the_grant_remains() -> Result<()> {
     let (_harness, repo, socket) = fixture().await?;
     socket.state.pick_other.store(true, Ordering::SeqCst);
@@ -938,5 +959,29 @@ async fn logout_with_the_signer_gone_warns_that_the_grant_remains() -> Result<()
     let stderr = String::from_utf8_lossy(&output.stderr).to_lowercase();
     assert!(stderr.contains(&npub), "{stderr}");
     assert!(stderr.contains("revoke"), "{stderr}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn removing_an_active_socket_profile_ends_its_last_grant() -> Result<()> {
+    let (_harness, repo, socket) = fixture().await?;
+    run_ok(
+        &repo,
+        &[
+            "account",
+            "login",
+            "--socket",
+            "--profile",
+            "desktop",
+            "--local",
+            "--offline",
+        ],
+    )
+    .await?;
+    let account = socket.state.keys.public_key();
+    assert!(socket.state.logged_in(&account));
+    run_ok(&repo, &["account", "logout", "--local"]).await?;
+    assert_eq!(repo.config("nostr.signer").await?, None);
+    assert!(!socket.state.logged_in(&account));
     Ok(())
 }

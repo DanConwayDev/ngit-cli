@@ -676,12 +676,23 @@ pub(crate) fn reactivate_profile(alias: &str) -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug)]
+pub(super) struct ForgottenProfile(String);
+
+impl fmt::Display for ForgottenProfile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&missing_profile_credentials_message(&self.0))
+    }
+}
+
+impl std::error::Error for ForgottenProfile {}
+
 /// Prevent old Git alias mappings from silently selecting a different session
 /// after this machine's profile has been explicitly removed.
 pub fn ensure_profile_not_forgotten(alias: &str) -> Result<()> {
     let alias = normalize_alias(alias)?;
     if file_store::get_value(&format!("{FORGOTTEN_PROFILE_PREFIX}{alias}"))?.is_some() {
-        bail!("{}", missing_profile_credentials_message(&alias));
+        return Err(ForgottenProfile(alias).into());
     }
     Ok(())
 }

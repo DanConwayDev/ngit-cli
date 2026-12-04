@@ -767,8 +767,14 @@ pub async fn disconnect(path: PathBuf, account: PublicKey) -> Result<(), Disconn
     channel
         .call("disconnect", vec![json!(account.to_hex())])
         .await
-        .map_err(|error| DisconnectFailure { signer, error })?;
-    Ok(())
+        .and_then(|result| {
+            if result == Value::Bool(true) {
+                Ok(())
+            } else {
+                bail!("the signer did not confirm disconnect")
+            }
+        })
+        .map_err(|error| DisconnectFailure { signer, error })
 }
 
 /// Point a "not logged in" error at the command that logs in again.

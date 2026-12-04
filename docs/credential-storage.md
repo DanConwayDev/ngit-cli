@@ -293,9 +293,9 @@ without a session bus) and keeps any key stored for that npub. If the signer
 has no login for it, or no socket is there, stored credentials are what sign
 and are what logout removes. A locked or unresponsive signer stops logout
 before anything is deleted; `--keep-credentials` still clears the selection.
-When the signer can't be reached to end a login, logout still succeeds
-locally and warns that ngit may still be able to sign as the account, so you
-can revoke it in your signer app. Logout never deletes the signer's keys, and
+A socket-bound profile already identifies its backend. Logout can remove
+the profile locally even while the signer is locked. If ngit cannot revoke
+the grant, it warns that you can revoke access in your signer app. Logout never deletes the signer's keys, and
 `logout --all` does not log ngit out in the signer. `export-keys` cannot export a socket account's
 secrets.
 
