@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- Update Nostr dependencies for upstream fixes to NIP-46 signer response
+  and signature verification, authorization URLs and NIP-05 address
+  validation. Refresh the test relay for its NIP-42 authentication fix.
+
 - Build downloadable Unix archives with OpenSSL 3.5.10 LTS, which includes
   upstream security fixes from the November and December advisories.
 
