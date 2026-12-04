@@ -35,6 +35,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Run integration tests against the ngit-grasp 3.2.0 release-preparation
+  commit. Its dependency updates include the patched URL parser.
+
 - Refresh the Nix build inputs. Linux and Apple Silicon packages now use
   zlib 1.4.
 
