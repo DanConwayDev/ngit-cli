@@ -114,6 +114,11 @@ impl UnavailableTcpEndpoint {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .context("failed to bind unavailable TCP test endpoint")?;
+        Self::from_listener(listener)
+    }
+
+    /// Keep an existing service's address bound throughout an outage.
+    pub(crate) fn from_listener(listener: tokio::net::TcpListener) -> Result<Self> {
         let addr = listener
             .local_addr()
             .context("failed to read unavailable TCP test endpoint address")?;

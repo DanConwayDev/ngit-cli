@@ -15,9 +15,8 @@
 //!    `ngit push` to a nostr remote fans out to every git server listed in the
 //!    repo's announcement (`src/lib/push.rs:472`), so both grasps wind up with
 //!    the pack data and the announcement.
-//! 3. Test calls `Harness::take_grasp("primary")` and drops the returned
-//!    server. The subprocess is killed and its loopback port becomes unbindable
-//!    until kernel cleanup — connection attempts get `ECONNREFUSED`.
+//! 3. The harness takes the primary offline and keeps its Git and relay
+//!    endpoint unavailable for the rest of the clone.
 //! 4. Cloner: fresh repo, `git clone <nostr-url>`. `git-remote-nostr` iterates
 //!    `repo_ref.git_server` in announcement order (see
 //!    `src/bin/git_remote_nostr/fetch.rs:43`); the primary fails, the secondary
@@ -47,10 +46,10 @@ async fn clone_falls_through_when_first_grasp_is_unreachable() -> Result<()> {
     // Relay failure is intentional; use the shared failure allowance.
     .with_relay_timeout(test_harness::RelayTimeout::ExpectedFailure)
     .with_relay("default")
-    .with_grasp_server("primary")
     .with_grasp_server("secondary")
     .build()
     .await?;
+    harness.add_grasp_for_outage("primary").await?;
 
     let publisher = harness.fresh_repo()?;
     let display_name = "lighthouse fetch failover";
@@ -204,28 +203,38 @@ async fn clone_falls_through_when_first_grasp_is_unreachable() -> Result<()> {
         default_anns.len(),
     );
 
-    // --- step 4: take + drop the primary grasp ------------------------------
-    //
-    // `take_grasp` returns the owned `GraspServer`; dropping it signals
-    // the subprocess and waits for it to exit (`grasp.rs::Drop`). After
-    // this, `127.0.0.1:<primary_port>` no longer accepts connections.
-    let primary = harness
-        .take_grasp("primary")
-        .context("primary grasp was already taken or never registered")?;
-    let dead_url = primary.url().to_string();
-    drop(primary);
-
-    // Sanity check that the primary really is down — otherwise a passing
-    // test could just be hiding a no-op.
-    let probe = tokio::net::TcpStream::connect(dead_url.trim_start_matches("http://")).await;
+    // --- step 4: take the primary offline at its announced address ----------
+    let primary_clone = format!("{primary_url}/{npub}/{identifier}.git");
+    publisher
+        .git_ok(
+            [
+                "ls-remote",
+                "--exit-code",
+                &primary_clone,
+                "refs/heads/main",
+            ],
+            "primary serves main before the outage",
+        )
+        .await?;
+    let outage = harness.take_grasp_offline("primary").await?;
+    assert_eq!(primary_url, format!("http://{}", outage.addr()));
+    let listing = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        publisher
+            .git(["ls-remote", &primary_clone])
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .context("timed out probing the offline primary")??;
     assert!(
-        probe.is_err(),
-        "primary grasp should be down after drop, but TCP connect to {dead_url} succeeded",
+        !listing.status.success(),
+        "offline primary still serves Git"
     );
 
     // --- step 5: cloner clones — must succeed via secondary -----------------
     //
-    // `fresh_repo` runs *after* the take_grasp call, so the cloner's env
+    // `fresh_repo` runs *after* taking the primary offline, so the cloner's env
     // (`NGIT_GRASP_DEFAULT_SET`) only references the secondary. That's
     // immaterial for clone resolution — git-remote-nostr reads the git
     // server list from the announcement, not from env vars — but it

@@ -468,6 +468,13 @@ binaries retain the bounded startup compatibility fallback. This is a private
 test protocol, not deployment configuration. Readiness requires a complete
 HTTP status line; TCP connection success alone is insufficient.
 
+For a GRASP outage during a test, register the primary with
+`add_grasp_for_outage` before creating the client repo. The harness forwards
+Git and relay traffic from the advertised address to the real subprocess.
+`take_grasp_offline` drains the forwarding tasks and stops the subprocess.
+Keep its returned guard alive through the client operation so the same port
+stays bound and closes new connections.
+
 **Git fixture shutdown:** the accept loop owns all connection tasks. Explicit
 stop cancels and joins them; drop cancels the owner. Git subprocesses are
 cancelled with their request, and stdin, stdout and stderr are driven

@@ -196,10 +196,10 @@ async fn capture_snapshot() -> Result<Snapshot> {
     // Relay failure is intentional; use the shared failure allowance.
     .with_relay_timeout(test_harness::RelayTimeout::ExpectedFailure)
     .with_relay("default")
-    .with_grasp_server("repo")
     .with_grasp_server_grasp06("user_grasp")
     .build()
     .await?;
+    harness.add_grasp_for_outage("repo").await?;
 
     // --- 1. Maintainer publishes the repo with only the "repo" grasp ---------
     let (publisher, published) = harness
@@ -335,23 +335,11 @@ async fn capture_snapshot() -> Result<Snapshot> {
 
     // --- 8. Take the only repo grasp offline ---------------------------------
     //
-    // After this drop, ALL servers in the repo announcement are dead. The
+    // After this outage, ALL servers in the repo announcement are dead. The
     // contributor's env snapshot (captured at clone time) still lists the now-
     // dead server in `NGIT_GRASP_DEFAULT_SET`, but `push.rs` will exhaust the
     // repo announcement servers first, then fall back to the user grasp list.
-    let repo_grasp = harness
-        .take_grasp("repo")
-        .context("repo grasp was never registered or already taken")?;
-    let dead_url = repo_grasp.url().to_string();
-    drop(repo_grasp);
-
-    // Sanity: confirm the repo grasp is actually unreachable.
-    let probe = tokio::net::TcpStream::connect(dead_url.trim_start_matches("http://")).await;
-    assert!(
-        probe.is_err(),
-        "repo grasp should be unreachable after drop, but TCP connect to \
-         {dead_url} succeeded — cannot test all-servers-down path",
-    );
+    let _outage = harness.take_grasp_offline("repo").await?;
 
     // --- 9. Contributor: ngit send --force-pr --------------------------------
     //

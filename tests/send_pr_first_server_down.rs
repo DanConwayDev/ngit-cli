@@ -30,8 +30,7 @@
 //! 5. **Maintainer advances `main`** (same as `send_pr.rs`) — both servers
 //!    still alive.
 //! 6. Contributor commits `t4.md`.
-//! 7. **Primary grasp (`"repo"`) is taken offline** via `Harness::take_grasp`
-//!    + `drop` — `127.0.0.1:<primary_port>` no longer accepts connections.
+//! 7. The harness takes the primary grasp offline at its announced address.
 //! 8. Contributor runs `ngit send HEAD~2 --force-pr`. The contributor's env
 //!    (`NGIT_GRASP_DEFAULT_SET`) was snapshot-ted before the kill, so it still
 //!    lists the dead server first — exactly the path through the push loop that
@@ -166,8 +165,6 @@ async fn snapshot() -> Arc<Snapshot> {
 
 async fn capture_snapshot() -> Result<Snapshot> {
     // --- Harness: one vanilla relay + two grasp servers ----------------------
-    //
-    // `mut` because `take_grasp` requires mutable access to the roster.
     let mut harness = Harness::builder(
         env!("CARGO_BIN_EXE_ngit"),
         env!("CARGO_BIN_EXE_git-remote-nostr"),
@@ -175,10 +172,10 @@ async fn capture_snapshot() -> Result<Snapshot> {
     // Relay failure is intentional; use the shared failure allowance.
     .with_relay_timeout(test_harness::RelayTimeout::ExpectedFailure)
     .with_relay("default")
-    .with_grasp_server("repo")
     .with_grasp_server("repo_secondary")
     .build()
     .await?;
+    harness.add_grasp_for_outage("repo").await?;
 
     // --- 1. Maintainer publishes the repo with both grasps -------------------
     let (publisher, published) = harness
@@ -306,26 +303,10 @@ async fn capture_snapshot() -> Result<Snapshot> {
 
     // --- 7. Take primary grasp offline just before the send ------------------
     //
-    // `take_grasp` removes "repo" from the harness roster and returns it;
-    // `drop` kills the subprocess. After this point the primary's port no
-    // longer accepts connections.
-    //
     // Critically, `contributor` captured `harness.env()` at clone time so
     // its `NGIT_GRASP_DEFAULT_SET` still lists the dead server first — which
     // is exactly the code path we need to exercise in the push loop.
-    let primary_grasp = harness
-        .take_grasp("repo")
-        .context("primary grasp was already taken or never registered")?;
-    let dead_url = primary_grasp.url().to_string();
-    drop(primary_grasp);
-
-    // Sanity: confirm the primary is actually down before invoking ngit send.
-    let probe = tokio::net::TcpStream::connect(dead_url.trim_start_matches("http://")).await;
-    assert!(
-        probe.is_err(),
-        "primary grasp should be unreachable after drop, but TCP connect to \
-         {dead_url} succeeded — cannot test server-down path",
-    );
+    let _outage = harness.take_grasp_offline("repo").await?;
 
     // --- 8. Contributor: ngit send --force-pr --------------------------------
     let send_out = contributor
@@ -523,8 +504,8 @@ async fn branch_name_tag_matches(#[future] snapshot: Arc<Snapshot>) -> Result<()
 ///
 /// `push_refs_and_generate_pr_or_pr_update_event` (push.rs:736-753) generates
 /// the unsigned PR event on the first **successful** push. Because the primary
-/// server is offline when `ngit send` runs (step 7 drops it), the push attempt
-/// to the primary returns `Err` and the event is not generated on that
+/// server is offline when `ngit send` runs (step 7 takes it offline), the push
+/// attempt to the primary returns `Err` and the event is not generated on that
 /// iteration. On the next iteration the secondary succeeds, and the event is
 /// generated with the secondary's clone URL. That URL is therefore what appears
 /// in the `clone` tag — the property this test was written to guard.

@@ -133,10 +133,30 @@ impl Harness {
             .unwrap_or(&[])
     }
 
+    /// Register a GRASP fixture that can be taken offline at its original URL.
+    /// Add it before creating repos so their environment includes its address.
+    pub async fn add_grasp_for_outage(&mut self, role: &str) -> Result<()> {
+        let server = GraspServer::start_for_outage(role.to_owned()).await?;
+        self.grasps.entry(role.to_owned()).or_default().push(server);
+        Ok(())
+    }
+
+    /// Remove the fixture from discovery and keep its advertised address
+    /// unavailable for as long as the caller holds the returned guard.
+    pub async fn take_grasp_offline(
+        &mut self,
+        role: &str,
+    ) -> Result<crate::UnavailableTcpEndpoint> {
+        self.take_grasp(role)
+            .with_context(|| format!("no GRASP fixture for role {role:?}"))?
+            .into_unavailable()
+            .await
+    }
+
     /// Take ownership of a grasp server registered under `role`, removing
-    /// it from the harness. Dropping the returned value kills the
-    /// subprocess — useful for tests that need to simulate a downed git
-    /// server and exercise client-side fallback behaviour.
+    /// it from the harness. Dropping the returned value kills the subprocess
+    /// and releases its port. Use [`Self::take_grasp_offline`] when testing
+    /// an outage at an advertised address.
     ///
     /// Returns `None` when the role has no remaining grasp servers (either
     /// it was never registered or every registered server has already been
@@ -151,15 +171,9 @@ impl Harness {
         self.grasps.get_mut(role).and_then(|v| v.pop())
     }
 
-    /// Take ownership of a vanilla git server registered under `role`,
-    /// removing it from the harness. Dropping the returned value shuts the
-    /// listener down — useful for tests that need every git server
-    /// unreachable while relay surfaces stay live.
-    ///
-    /// Vanilla git servers contribute nothing to [`Harness::env`], so the
-    /// take only affects role lookups; clone URLs already recorded in repo
-    /// announcements keep pointing at the now-dead address, which is
-    /// exactly what a downed-server test wants.
+    /// Remove a vanilla Git server from the harness. For outage tests, use
+    /// [`VanillaGitServer::into_unavailable`] to keep its advertised port
+    /// reserved while the relay and the rest of the harness keep running.
     pub fn take_vanilla_git_server(&mut self, role: &str) -> Option<VanillaGitServer> {
         self.vanilla_git_servers.get_mut(role).and_then(|v| v.pop())
     }

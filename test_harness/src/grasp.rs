@@ -35,10 +35,16 @@ use std::{
 use anyhow::{Context, Result, bail};
 use nostr_sdk::prelude::*;
 use tempfile::TempDir;
-use tokio::{io::AsyncWriteExt, time::sleep};
+use tokio::{
+    io::AsyncWriteExt,
+    net::{TcpListener, TcpStream},
+    sync::oneshot,
+    task::{JoinHandle, JoinSet},
+    time::sleep,
+};
 
 use crate::{
-    port::{self, PortReservation},
+    port::{self, PortReservation, UnavailableTcpEndpoint},
     query,
 };
 
@@ -69,10 +75,18 @@ pub struct GraspServer {
     base_path: String,
     port: u16,
     process: Child,
+    forwarder: Option<GraspForwarder>,
     /// Held purely to keep the tempdir alive — `git_data_path` shares its
     /// lifetime.
     _git_data_dir: TempDir,
     git_data_path: PathBuf,
+}
+
+/// Dropping the sender stops the accept loop even on early test teardown.
+#[derive(Debug)]
+struct GraspForwarder {
+    stop: oneshot::Sender<()>,
+    task: JoinHandle<std::io::Result<TcpListener>>,
 }
 
 impl GraspServer {
@@ -85,7 +99,7 @@ impl GraspServer {
         role: impl Into<String>,
         reservation: PortReservation,
     ) -> Result<Self> {
-        Self::start_inner(role.into(), reservation, false, None, "/".to_string()).await
+        Self::start_inner(role.into(), reservation, false, None, "/".to_string(), None).await
     }
 
     /// Spawn ngit-grasp beneath a non-root public URL path.
@@ -94,7 +108,7 @@ impl GraspServer {
         reservation: PortReservation,
         base_path: String,
     ) -> Result<Self> {
-        Self::start_inner(role.into(), reservation, false, None, base_path).await
+        Self::start_inner(role.into(), reservation, false, None, base_path, None).await
     }
 
     /// Spawn ngit-grasp with GRASP-06 `/prs/` endpoint enabled
@@ -110,7 +124,7 @@ impl GraspServer {
         role: impl Into<String>,
         reservation: PortReservation,
     ) -> Result<Self> {
-        Self::start_inner(role.into(), reservation, true, None, "/".to_string()).await
+        Self::start_inner(role.into(), reservation, true, None, "/".to_string(), None).await
     }
 
     /// Spawn a path-mounted ngit-grasp with the GRASP-06 `/prs/` endpoint
@@ -120,7 +134,7 @@ impl GraspServer {
         reservation: PortReservation,
         base_path: String,
     ) -> Result<Self> {
-        Self::start_inner(role.into(), reservation, true, None, base_path).await
+        Self::start_inner(role.into(), reservation, true, None, base_path, None).await
     }
 
     /// Spawn a GRASP-08 private service whose static membership contains the
@@ -136,8 +150,64 @@ impl GraspServer {
             false,
             Some(member),
             "/".to_string(),
+            None,
         )
         .await
+    }
+
+    /// Keep the advertised listener in the harness while a real GRASP process
+    /// serves behind it. This also works when the subprocess binds its own
+    /// port.
+    pub(crate) async fn start_for_outage(role: String) -> Result<Self> {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+        let public_port = listener.local_addr()?.port();
+        let mut server = Self::start_inner(
+            role,
+            port::reserve_port()?,
+            false,
+            None,
+            "/".to_string(),
+            Some(public_port),
+        )
+        .await?;
+        let backend_port = server.port;
+        let (stop, mut stopping) = oneshot::channel();
+        let task = tokio::spawn(async move {
+            let mut connections = JoinSet::new();
+            loop {
+                tokio::select! {
+                    _ = &mut stopping => {
+                        connections.shutdown().await;
+                        return Ok(listener);
+                    }
+                    accepted = listener.accept() => {
+                        let (mut client, _) = accepted?;
+                        connections.spawn(async move {
+                            let mut upstream = TcpStream::connect(("127.0.0.1", backend_port)).await?;
+                            tokio::io::copy_bidirectional(&mut client, &mut upstream).await
+                        });
+                    }
+                    Some(_) = connections.join_next() => {}
+                }
+            }
+        });
+        server.forwarder = Some(GraspForwarder { stop, task });
+        Ok(server)
+    }
+
+    /// Stop forwarding both Git and relay traffic, then stop the subprocess.
+    /// The returned guard closes connections on the advertised address.
+    pub(crate) async fn into_unavailable(mut self) -> Result<UnavailableTcpEndpoint> {
+        let forwarder = self
+            .forwarder
+            .take()
+            .context("GRASP server was not configured for an outage")?;
+        drop(forwarder.stop);
+        let listener = forwarder
+            .task
+            .await
+            .context("GRASP forwarder stopped unexpectedly")??;
+        UnavailableTcpEndpoint::from_listener(listener)
     }
 
     /// Common implementation for [`start`][Self::start] and
@@ -149,6 +219,7 @@ impl GraspServer {
         grasp06: bool,
         private_member: Option<String>,
         base_path: String,
+        public_port: Option<u16>,
     ) -> Result<Self> {
         let binary = locate_binary()?;
 
@@ -168,6 +239,7 @@ impl GraspServer {
                 grasp06,
                 private_member.as_deref(),
                 &base_path,
+                public_port,
             )
             .await
             {
@@ -212,11 +284,13 @@ impl GraspServer {
         grasp06: bool,
         private_member: Option<&str>,
         base_path: &str,
+        public_port: Option<u16>,
     ) -> std::result::Result<Self, StartFailure> {
         let port = reservation.port();
         let bind_address = format!("127.0.0.1:{port}");
         let service_suffix = if base_path == "/" { "" } else { base_path };
-        let url = format!("http://127.0.0.1:{port}{service_suffix}");
+        let public_address = format!("127.0.0.1:{}", public_port.unwrap_or(port));
+        let url = format!("http://{public_address}{service_suffix}");
 
         let git_data_dir = TempDir::new()
             .context("failed to allocate tempdir for ngit-grasp git data")
@@ -241,7 +315,7 @@ impl GraspServer {
             // the test crate's working directory.
             .current_dir(&git_data_path)
             .env("NGIT_BIND_ADDRESS", &bind_address)
-            .env("NGIT_DOMAIN", &bind_address)
+            .env("NGIT_DOMAIN", &public_address)
             .env("NGIT_BASE_PATH", base_path)
             .env("NGIT_GIT_DATA_PATH", &git_data_path)
             .env("NGIT_DATABASE_BACKEND", "memory")
@@ -303,6 +377,7 @@ impl GraspServer {
             base_path: base_path.to_string(),
             port,
             process,
+            forwarder: None,
             _git_data_dir: git_data_dir,
             git_data_path,
         };
@@ -416,12 +491,7 @@ impl GraspServer {
     /// service. Useful for tests that publish a vanilla event directly (rare;
     /// usually you want [`events`] instead).
     pub fn relay_url(&self) -> String {
-        let service_suffix = if self.base_path == "/" {
-            ""
-        } else {
-            &self.base_path
-        };
-        format!("ws://127.0.0.1:{}{service_suffix}", self.port)
+        self.url.replacen("http://", "ws://", 1)
     }
 
     /// Root path under which ngit-grasp creates bare repositories on receipt

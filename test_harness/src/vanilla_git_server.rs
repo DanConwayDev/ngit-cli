@@ -96,7 +96,7 @@ use tokio::{
     task::{JoinHandle, JoinSet},
 };
 
-use crate::port::PortReservation;
+use crate::port::{PortReservation, UnavailableTcpEndpoint};
 
 #[derive(Debug, Default)]
 struct RequestCounts {
@@ -122,7 +122,7 @@ pub struct VanillaGitServer {
     /// Shutdown signal sender. `take()`n in `Drop` (and consumed by `stop`).
     shutdown_tx: Option<oneshot::Sender<()>>,
     /// Accept loop join handle. Awaited by `stop`, aborted by `Drop`.
-    handle: Option<JoinHandle<()>>,
+    handle: Option<JoinHandle<TcpListener>>,
     /// Holds the bare repo. Cleaned up on drop.
     _temp_dir: TempDir,
 }
@@ -287,7 +287,7 @@ impl VanillaGitServer {
         let request_counts = Arc::new(RequestCounts::default());
         let serve_request_counts = Arc::clone(&request_counts);
 
-        let handle: JoinHandle<()> = tokio::spawn(async move {
+        let handle = tokio::spawn(async move {
             let mut connections = JoinSet::new();
             loop {
                 tokio::select! {
@@ -331,6 +331,7 @@ impl VanillaGitServer {
                 }
             }
             connections.shutdown().await;
+            listener
         });
 
         let url = format!("http://127.0.0.1:{port}");
@@ -430,13 +431,25 @@ impl VanillaGitServer {
 
     /// Explicit shutdown. Equivalent to dropping, but `await`able and
     /// waits for connection tasks to be cancelled. Prefer drop in tests.
-    pub async fn stop(mut self) {
+    pub async fn stop(self) {
+        let _ = self.shutdown().await;
+    }
+
+    /// End Git service and close new connections on the same port until the
+    /// returned endpoint is dropped. No other fixture can take the address.
+    pub async fn into_unavailable(self) -> Result<UnavailableTcpEndpoint> {
+        UnavailableTcpEndpoint::from_listener(self.shutdown().await?)
+    }
+
+    async fn shutdown(mut self) -> Result<TcpListener> {
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
         }
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.await;
-        }
+        self.handle
+            .take()
+            .context("missing Git server accept task")?
+            .await
+            .context("Git server accept task failed during shutdown")
     }
 }
 
