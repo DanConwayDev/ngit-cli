@@ -58,7 +58,9 @@ const MAX_MESSAGE: usize = 1024 * 1024;
 
 /// NIP-5F error codes ngit acts on. Unknown codes count as internal errors.
 const ERROR_NOT_LOGGED_IN: i64 = 4;
+#[cfg(unix)]
 const ERROR_INTERNAL: i64 = 10;
+#[cfg(unix)]
 const KNOWN_ERRORS: [i64; 6] = [1, 2, 3, ERROR_NOT_LOGGED_IN, 5, ERROR_INTERNAL];
 
 /// The socket ngit signs through in this context, if it exists.
@@ -470,6 +472,7 @@ pub struct SignerSocketError {
     pub message: String,
 }
 
+#[cfg(unix)]
 impl SignerSocketError {
     fn from_response(error: &Value) -> Self {
         let code = error

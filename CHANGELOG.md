@@ -32,6 +32,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Keep Windows builds working with the revised Unix socket signer protocol.
 - Reusing private GRASP relays across repositories skips encryption, signing,
   and publication of an unchanged private Git relay list. On Unix, ngit caches
   the plaintext of a newly published list before verifying it.

@@ -2227,7 +2227,7 @@ mod tests {
             signer_socket_key(&two.join("signer.sock")),
         );
         assert_ne!(one, two);
-        assert!(one.starts_with('/'));
+        assert!(Path::new(&one).is_absolute());
         #[cfg(unix)]
         {
             use std::os::unix::ffi::OsStrExt;
