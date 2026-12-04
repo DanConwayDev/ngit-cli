@@ -57,7 +57,7 @@ qrcode = { version = "0.14.1", default-features = false }
 # the application to install a process-wide provider before building a client;
 # ngit does that explicitly through `tls::install_default_crypto_provider`.
 reqwest = { version = "0.13.5", default-features = false, features = ["charset", "http2", "json", "rustls-no-provider", "stream", "system-proxy"] }
-rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
+rustls = { version = "0.23.47", default-features = false, features = ["ring", "std"] }
 scrypt = "0.12.0"
 semver = "1.0"
 serde = { version = "1.0.229", features = ["derive"] }

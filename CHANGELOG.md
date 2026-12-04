@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- Update Rustls to 0.23.47 for upstream TLS 1.3 early-data and QUIC
+  handshake checks. ngit continues to use the Ring provider.
+
 - Update Nostr dependencies for upstream fixes to NIP-46 signer response
   and signature verification, authorization URLs and NIP-05 address
   validation. Refresh the test relay for its NIP-42 authentication fix.
