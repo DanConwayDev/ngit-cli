@@ -35,6 +35,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Refresh the Nix build inputs. Linux and Apple Silicon packages now use
+  zlib 1.4.
+
 - Speak the revised NIP-5F local signer protocol, where signers have no
   default account. Log in with `ngit account login --socket [npub]`: the
   signer asks you to pick an account and ngit saves it as the login. Without
