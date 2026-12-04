@@ -19,7 +19,7 @@ nostr:// URLs and cloning:
   `ngit pr checkout <ID|nevent>` materialises one on demand.
 
 Is this a nostr repository?:
-    git remote -v | grep -Eq '(nostr|grasp)://'   # primary check, no cache needed
+    git remote -v | grep -Eq '(nostr|grasp)://'   # works without a cache
     ngit repo --json --offline            # full metadata when needed
 
   Offline inspection uses the selected public identity for maintainer status

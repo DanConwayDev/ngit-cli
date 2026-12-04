@@ -9,7 +9,7 @@ Workflows:
     add or remove PR labels                             ngit pr --help
     add or remove issue labels                          ngit issue --help
     issues, and resolving them from commit messages      ngit issue --help
-    clone URLs (nostr://, grasp://), hosting, maintainers ngit repo --help
+    nostr:// and grasp:// URLs, hosting, maintainers     ngit repo --help
     CI results, trust, workflow files, secrets           ngit ci --help
     accounts, login, signers, stored secrets             ngit account --help
     git servers out of step with Nostr state             ngit sync --help
