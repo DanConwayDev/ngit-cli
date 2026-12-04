@@ -41,6 +41,7 @@ PY
       --bins --example android_tls
     cp "$CARGO_TARGET_DIR/x86_64-linux-android/debug/ngit" "$output_dir/ngit"
     cp "$CARGO_TARGET_DIR/x86_64-linux-android/debug/git-remote-nostr" "$output_dir/git-remote-nostr"
+    cp "$CARGO_TARGET_DIR/x86_64-linux-android/debug/git-remote-grasp" "$output_dir/git-remote-grasp"
     cp "$CARGO_TARGET_DIR/x86_64-linux-android/debug/examples/android_tls" "$output_dir/probe"
     ;;
   start)

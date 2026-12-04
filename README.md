@@ -7,6 +7,12 @@ nostr plugin for git
 - to open a PR, push a branch with the prefix `pr/` or use `ngit send` for advanced options
 - publish a repository to nostr with `ngit init`
 
+To try the experimental `grasp://` scheme, run `git clone grasp://ngit.dev/ngit.git`.
+It currently supports the same URLs, Git servers and patch proposals as
+`nostr://`. As the Grasp specification evolves, `grasp://` is intended to
+support a narrower feature set, which may require Grasp hosting and exclude
+patch proposals.
+
 browse [gitworkshop.dev/repos](https://gitworkshop.dev/repos) to find nostr repositories.
 
 ## install
@@ -14,12 +20,15 @@ browse [gitworkshop.dev/repos](https://gitworkshop.dev/repos) to find nostr repo
 install options:
 
 1. live on the edge with one-line install: `curl -Ls https://ngit.dev/install.sh | bash`
-2. **build from source**: clone this repository, [install rust and cargo](https://www.rust-lang.org/tools/install), checkout the latest release tag, run `cargo build --release` and move `./target/release/ngit` and `./target/release/git-remote-nostr` to your PATH.
+2. **build from source**: clone this repository, [install rust and cargo](https://www.rust-lang.org/tools/install), checkout the latest release tag, run `cargo build --release` and move `ngit`, `git-remote-nostr`, and `git-remote-grasp` from `target/release/` to your PATH.
 3. **install with cargo**: [install rust and cargo](https://www.rust-lang.org/tools/install), run `cargo install ngit`, make sure `~/.cargo/bin` is in your PATH
 4. **install with nix**: run `nix profile add 'git+https://ngit.dev/ngit.git?ref=stable'`. the `stable` branch always points at the latest stable release.
 5. download the latest release binaries from [gitworkshop.dev/ngit](https://gitworkshop.dev/ngit) and add to PATH
 
-run the commands `ngit` and `git-remote-nostr` to ensure the binaries are in your PATH. `git-remote-nostr` is a small compatibility launcher that git discovers by name; the implementation lives in `ngit`, so both need installing together.
+Git discovers each helper by its executable name. Check the installation with
+`ngit --version`, `git-remote-nostr --version`, and `git-remote-grasp --version`.
+If an older standalone updater installed only the original two binaries, rerun
+the standalone installer to add the experimental helper.
 
 ### trusting locally installed certificate authorities
 

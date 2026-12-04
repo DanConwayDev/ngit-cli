@@ -66,6 +66,7 @@ class ArchiveTests(unittest.TestCase):
                 entries = {"ngit": ngit}
                 if include_helper:
                     entries["git-remote-nostr"] = helper
+                    entries["git-remote-grasp"] = helper
                 for name, data in entries.items():
                     member = tarfile.TarInfo(name)
                     member.size = len(data)
@@ -78,6 +79,7 @@ class ArchiveTests(unittest.TestCase):
             with zipfile.ZipFile(archive, "w") as output:
                 output.writestr("ngit.exe", b"WinHTTP and WinCNG")
                 output.writestr("git-remote-nostr.exe", b"launcher")
+                output.writestr("git-remote-grasp.exe", b"launcher")
             verify.verify(archive)
 
     def universal(self, versions):

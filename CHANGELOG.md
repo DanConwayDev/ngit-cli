@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Add experimental `grasp://` Git remotes. They currently behave like
+  `nostr://`, including support for ordinary Git servers and patch proposals.
+  Future versions are intended to follow a narrower Grasp feature set.
 - Follow a commit or PR through CI with `ngit ci watch <target>`. After
   `ci trigger` or `ci rerun`, ngit prints the watch command for that
   repository and commit. Use `ci status` for a snapshot or keep using

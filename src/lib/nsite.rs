@@ -382,8 +382,8 @@ fn validate_manifest_input(input: &NsiteManifestInput) -> Result<()> {
     if let Some(source) = input.source.as_deref() {
         validate_optional_metadata("source", Some(source))?;
         let source_url = Url::parse(source).context("nsite source must be an absolute URL")?;
-        if !matches!(source_url.scheme(), "https" | "nostr") {
-            bail!("nsite source must use the https or nostr scheme");
+        if !matches!(source_url.scheme(), "https" | "nostr" | "grasp") {
+            bail!("nsite source must use the https, nostr or grasp scheme");
         }
         if source_url.scheme() == "https"
             && (!source_url.username().is_empty() || source_url.password().is_some())

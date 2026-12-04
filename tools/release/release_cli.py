@@ -10,12 +10,16 @@ import tempfile
 
 @contextmanager
 def environment(release):
-    # plan() has already validated all archives and their source/checksums.
+    # Publication and post-release repair have already verified the archive.
     asset = next(a for a in release["assets"] if a["path"].name == "ngit-x86_64-unknown-linux-musl.tar.gz")
     with tempfile.TemporaryDirectory(prefix="ngit-release-cli-") as temporary:
         directory = Path(temporary)
         with tarfile.open(asset["path"]) as archive:
-            for name in ("ngit", "git-remote-nostr"):
+            names = ["ngit", "git-remote-nostr"]
+            # Repair can select a signed release from before the Grasp launcher.
+            if "git-remote-grasp" in archive.getnames():
+                names.append("git-remote-grasp")
+            for name in names:
                 member = archive.getmember(name)
                 if not member.isfile():
                     raise ValueError("Publication CLI must be a regular archive member")

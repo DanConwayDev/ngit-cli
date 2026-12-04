@@ -10,6 +10,17 @@ use std::{
 use anyhow::{Context, Result, bail};
 use tokio::{process::Command, time::timeout};
 
+use crate::self_update::{
+    INSTALL_RECEIPT_FILENAME as RECEIPT, InstallReceipt, release_has_grasp_helper,
+};
+
+const NOSTR_HELPER: &str = "git-remote-nostr";
+const GRASP_HELPER: &str = "git-remote-grasp";
+
+fn helper_names(grasp_helper: bool) -> impl Iterator<Item = &'static str> {
+    std::iter::once(NOSTR_HELPER).chain(grasp_helper.then_some(GRASP_HELPER))
+}
+
 fn executable(path: &Path) -> bool {
     if !path.is_file() {
         return false;
@@ -65,17 +76,24 @@ async fn probe(program: &Path, args: &[&str], path: Option<&OsStr>) -> Result<St
         .to_owned())
 }
 
+struct SelectedHelper {
+    name: &'static str,
+    path: PathBuf,
+    conflict: bool,
+}
+
 pub struct Lookup {
     pub conflict: bool,
     pub warnings: Vec<String>,
-    helper: Option<PathBuf>,
+    helpers: Vec<SelectedHelper>,
     git_path: std::ffi::OsString,
 }
 
 impl Lookup {
     /// Compare with the selected release, including explicit older versions.
     pub async fn check_version(&mut self, expected: &str) {
-        if let Some(helper) = &self.helper {
+        for helper in &self.helpers {
+            let helper = &helper.path;
             match probe(helper, &["--version"], Some(&self.git_path)).await {
                 Ok(version) if version.trim() == format!("v{expected}") => {},
                 Ok(version) => self.warnings.push(format!(
@@ -89,11 +107,20 @@ impl Lookup {
 /// Git prepends its exec-path (including GIT_EXEC_PATH) to its inherited PATH.
 /// This cannot predict a later invocation through a different shell or wrapper.
 pub async fn inspect(current: &Path) -> Result<Lookup> {
-    let path = env::var_os("PATH").context("PATH is unset; cannot verify Git's helper")?;
-    inspect_with_path(current, &path).await
+    inspect_helpers(current, true).await
 }
 
-async fn inspect_with_path(current: &Path, path: &OsStr) -> Result<Lookup> {
+/// Inspect Git selection for the requested release, including older releases.
+pub async fn inspect_release(current: &Path, version: &str) -> Result<Lookup> {
+    inspect_helpers(current, release_has_grasp_helper(version)?).await
+}
+
+async fn inspect_helpers(current: &Path, grasp_helper: bool) -> Result<Lookup> {
+    let path = env::var_os("PATH").context("PATH is unset; cannot verify Git's helper")?;
+    inspect_with_path(current, &path, grasp_helper).await
+}
+
+async fn inspect_with_path(current: &Path, path: &OsStr, grasp_helper: bool) -> Result<Lookup> {
     let current = current
         .canonicalize()
         .with_context(|| format!("Cannot resolve ngit at {}", current.display()))?;
@@ -109,15 +136,11 @@ async fn inspect_with_path(current: &Path, path: &OsStr) -> Result<Lookup> {
     }
     let exec_path = env::current_dir()?.join(exec_path);
     let git_path = env::join_paths(std::iter::once(exec_path).chain(env::split_paths(path)))?;
-    let helper = lookup("git-remote-nostr", &git_path);
-    let expected = current
-        .parent()
-        .context("ngit has no parent directory")?
-        .join(format!("git-remote-nostr{}", env::consts::EXE_SUFFIX));
+    let directory = current.parent().context("ngit has no parent directory")?;
     let mut result = Lookup {
         conflict: false,
         warnings: Vec::new(),
-        helper,
+        helpers: Vec::new(),
         git_path,
     };
     if let Some(active) = lookup("ngit", path) {
@@ -131,20 +154,33 @@ async fn inspect_with_path(current: &Path, path: &OsStr) -> Result<Lookup> {
             current.display()
         ));
     }
-    match &result.helper {
-        Some(active) if !same_file(active, &expected) => {
+    for name in helper_names(grasp_helper) {
+        let expected = directory.join(format!("{name}{}", env::consts::EXE_SUFFIX));
+        let Some(path) = lookup(name, &result.git_path) else {
+            result.warnings.push(format!("Git cannot find {name}; expected {}. Rerun the one-line installer for a standalone repair. For Cargo, reinstall with cargo install ngit --locked --force using the original --root and desired --version; otherwise use the owning package manager.", expected.display()));
+            continue;
+        };
+        let conflict = !same_file(&path, &expected);
+        if conflict {
             result.conflict = true;
-            result.warnings.push(format!("Git selects {} instead of {}. Verified standalone copies can be consolidated; Cargo, Nix and unreceipted copies require their original installation method. A helper in Git's exec-path takes precedence even after changing PATH.", active.display(), expected.display()));
-        },
-        None => result.warnings.push(format!("Git cannot find git-remote-nostr; expected {}. Rerun the one-line installer for a standalone repair. For Cargo, reinstall with cargo install ngit --locked --force using the original --root and desired --version; otherwise use the owning package manager.", expected.display())),
-        _ => {},
+            result.warnings.push(format!("Git selects {} instead of {}. Verified standalone copies can be consolidated; Cargo, Nix and unreceipted copies require their original installation method. A helper in Git's exec-path takes precedence even after changing PATH.", path.display(), expected.display()));
+        }
+        result.helpers.push(SelectedHelper {
+            name,
+            path,
+            conflict,
+        });
     }
     Ok(result)
 }
 
-const RECEIPT: &str = ".ngit-install-receipt.json";
+fn standalone_binaries(receipt: &InstallReceipt) -> impl Iterator<Item = String> {
+    std::iter::once("ngit")
+        .chain(helper_names(receipt.grasp_helper))
+        .map(|name| format!("{name}{}", env::consts::EXE_SUFFIX))
+}
 
-fn standalone_version(directory: &Path) -> Result<String> {
+fn standalone_receipt(directory: &Path) -> Result<InstallReceipt> {
     if directory.parent().is_some_and(|root| {
         [".crates.toml", ".crates2.json"]
             .iter()
@@ -158,11 +194,17 @@ fn standalone_version(directory: &Path) -> Result<String> {
     if directory.starts_with("/nix/store") {
         bail!("Nix installations cannot be consolidated");
     }
-    for name in [
-        format!("ngit{}", env::consts::EXE_SUFFIX),
-        format!("git-remote-nostr{}", env::consts::EXE_SUFFIX),
-        RECEIPT.to_owned(),
-    ] {
+    let path = directory.join(RECEIPT);
+    if !path.symlink_metadata()?.file_type().is_file() {
+        bail!("{} is not a regular standalone file", path.display());
+    }
+    let receipt = InstallReceipt::read(&path)?;
+    semver::Version::parse(&receipt.version)?;
+    Ok(receipt)
+}
+
+async fn verify_binaries(directory: &Path, receipt: &InstallReceipt, version: &str) -> Result<()> {
+    for name in standalone_binaries(receipt) {
         let path = directory.join(name);
         if !path
             .symlink_metadata()
@@ -172,25 +214,12 @@ fn standalone_version(directory: &Path) -> Result<String> {
         {
             bail!("{} is not a regular standalone file", path.display());
         }
-    }
-    let receipt: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(directory.join(RECEIPT))?)?;
-    if receipt["schema"] != 1 || receipt["method"] != "standalone" {
-        bail!("invalid standalone receipt in {}", directory.display());
-    }
-    let version = receipt["version"]
-        .as_str()
-        .context("receipt has no version")?;
-    semver::Version::parse(version)?;
-    Ok(version.to_owned())
-}
-
-async fn verify_pair(directory: &Path, version: &str) -> Result<()> {
-    for (name, expected) in [
-        ("ngit", format!("ngit {version}")),
-        ("git-remote-nostr", format!("v{version}")),
-    ] {
-        let path = directory.join(format!("{name}{}", env::consts::EXE_SUFFIX));
+        let prefix = if path.file_stem() == Some(OsStr::new("ngit")) {
+            "ngit "
+        } else {
+            "v"
+        };
+        let expected = format!("{prefix}{version}");
         if probe(&path, &["--version"], None).await?.trim() != expected {
             bail!(
                 "{} does not match its standalone receipt; repair it before consolidating",
@@ -201,13 +230,12 @@ async fn verify_pair(directory: &Path, version: &str) -> Result<()> {
     Ok(())
 }
 
-/// Return an obsolete standalone directory only when both complete pairs are
-/// receipted and the active ngit is the one the caller intends to retain.
+/// Find the receipted standalone directory that owns every conflicting helper.
 pub async fn consolidation_candidate(current: &Path, target: &str) -> Result<Option<PathBuf>> {
     let current = current
         .canonicalize()
         .with_context(|| format!("Cannot resolve ngit at {}", current.display()))?;
-    let inspected = inspect(&current).await?;
+    let inspected = inspect_release(&current, target).await?;
     if !inspected.conflict {
         return Ok(None);
     }
@@ -218,42 +246,52 @@ pub async fn consolidation_candidate(current: &Path, target: &str) -> Result<Opt
     let retained = current
         .parent()
         .context("ngit has no installation directory")?;
-    let retained_version = standalone_version(retained)?;
-    verify_pair(retained, &retained_version).await?;
-    let helper = inspected.helper.context("Git helper is missing")?;
-    // Do not follow a final executable symlink to delete its target elsewhere.
-    if !helper
-        .symlink_metadata()
-        .with_context(|| format!("Cannot inspect Git helper {}", helper.display()))?
-        .file_type()
-        .is_file()
-    {
-        bail!(
-            "Resolve the conflicting helper symlink through its installation method (for example Nix): {}",
-            helper.display()
-        );
-    }
-    let obsolete = helper
+    let retained_receipt = standalone_receipt(retained)?;
+    verify_binaries(retained, &retained_receipt, &retained_receipt.version).await?;
+
+    let mut conflicts = inspected.helpers.iter().filter(|helper| helper.conflict);
+    let first = conflicts.next().context("Git helper conflict is missing")?;
+    let obsolete = first
+        .path
         .parent()
         .context("helper has no directory")?
-        .canonicalize()
-        .with_context(|| format!("Cannot resolve directory containing {}", helper.display()))?;
+        .canonicalize()?;
     if obsolete == retained {
         bail!("Cannot consolidate within the retained directory");
     }
-    let old_version = standalone_version(&obsolete)?;
-    if semver::Version::parse(&old_version)? > semver::Version::parse(target)? {
+    let receipt = standalone_receipt(&obsolete)?;
+    for helper in std::iter::once(first).chain(conflicts) {
+        if helper
+            .path
+            .parent()
+            .context("helper has no directory")?
+            .canonicalize()?
+            != obsolete
+        {
+            bail!(
+                "Git selects conflicting helpers from multiple directories; resolve the conflicts through their installation methods"
+            );
+        }
+        if helper.name == GRASP_HELPER && !receipt.grasp_helper {
+            bail!(
+                "The standalone receipt does not own {}; resolve this helper through its installation method",
+                helper.path.display()
+            );
+        }
+    }
+    if semver::Version::parse(&receipt.version)? > semver::Version::parse(target)? {
         bail!(
-            "Conflicting standalone {} is newer ({old_version}); select that installation or resolve it manually",
-            obsolete.display()
+            "Conflicting standalone {} is newer ({}); select that installation or resolve it manually",
+            obsolete.display(),
+            receipt.version
         );
     }
-    verify_pair(&obsolete, &old_version).await?;
+    verify_binaries(&obsolete, &receipt, &receipt.version).await?;
     Ok(Some(obsolete))
 }
 
-/// Quarantine only the two binaries and receipt, prove lookup is fixed, then
-/// delete the quarantine. Any failure before deletion restores the old pair.
+/// Quarantine only the standalone binaries and receipt, prove lookup is fixed,
+/// then delete the quarantine. Any failure before deletion restores the files.
 pub async fn consolidate(current: &Path, version: &str) -> Result<()> {
     let Some(obsolete) = consolidation_candidate(current, version).await? else {
         return Ok(());
@@ -263,7 +301,6 @@ pub async fn consolidate(current: &Path, version: &str) -> Result<()> {
         .parent()
         .context("ngit has no directory")?
         .to_path_buf();
-    verify_pair(&retained, version).await?;
     let mut locks = Vec::new();
     for directory in [&retained, &obsolete] {
         let lock = directory.join(".ngit-install-lock");
@@ -299,24 +336,24 @@ async fn consolidate_locked(
     if consolidation_candidate(current, version).await?.as_deref() != Some(obsolete) {
         bail!("Installation selection changed; retry consolidation");
     }
-    verify_pair(
-        current
-            .canonicalize()?
-            .parent()
-            .context("ngit has no directory")?,
-        version,
-    )
-    .await?;
+    let current = current.canonicalize()?;
+    let retained = current.parent().context("ngit has no directory")?;
+    let retained_receipt = standalone_receipt(retained)?;
+    if release_has_grasp_helper(version)? && !retained_receipt.grasp_helper {
+        bail!(
+            "The retained standalone installation has no receipt for git-remote-grasp; rerun the standalone installer before consolidating"
+        );
+    }
+    verify_binaries(retained, &retained_receipt, version).await?;
+    let obsolete_receipt = standalone_receipt(obsolete)?;
     let backup = tempfile::Builder::new()
         .prefix(".ngit-retired-")
         .tempdir_in(obsolete)?;
     let mut moved = Vec::new();
     let result: Result<()> = async {
-        for name in [
-            format!("ngit{}", env::consts::EXE_SUFFIX),
-            format!("git-remote-nostr{}", env::consts::EXE_SUFFIX),
-            RECEIPT.to_owned(),
-        ] {
+        for name in
+            standalone_binaries(&obsolete_receipt).chain(std::iter::once(RECEIPT.to_owned()))
+        {
             let from = obsolete.join(&name);
             let to = backup.path().join(name);
             std::fs::rename(&from, &to).with_context(|| {
@@ -327,7 +364,7 @@ async fn consolidate_locked(
             })?;
             moved.push((from, to));
         }
-        let mut selected = inspect(current).await?;
+        let mut selected = inspect_release(&current, version).await?;
         selected.check_version(version).await;
         if !selected.warnings.is_empty() {
             bail!("Another conflict remains: {}", selected.warnings.join("; "));
@@ -355,7 +392,7 @@ async fn consolidate_locked(
         )
     })?;
     eprintln!(
-        "Removed obsolete standalone ngit files from {}; Git now selects the retained pair",
+        "Removed obsolete standalone ngit files from {}; Git now selects the retained installation",
         obsolete.display()
     );
     Ok(())
@@ -431,9 +468,30 @@ mod tests {
         .unwrap();
         fs::set_permissions(bin.join("git"), fs::Permissions::from_mode(0o755)).unwrap();
         let path = env::join_paths([&bin]).unwrap();
-        let mut inspected = inspect_with_path(&bin.join("ngit"), &path).await.unwrap();
+        let modern = inspect_with_path(&bin.join("ngit"), &path, true)
+            .await
+            .unwrap();
+        assert!(
+            modern
+                .warnings
+                .iter()
+                .any(|warning| warning.contains(GRASP_HELPER))
+        );
+        fs::copy(&helper, exec.join(GRASP_HELPER)).unwrap();
+        let modern = inspect_with_path(&bin.join("ngit"), &path, true)
+            .await
+            .unwrap();
+        assert!(
+            modern
+                .helpers
+                .iter()
+                .any(|helper| helper.name == GRASP_HELPER && helper.conflict)
+        );
+        let mut inspected = inspect_with_path(&bin.join("ngit"), &path, false)
+            .await
+            .unwrap();
         assert!(inspected.conflict);
-        assert_eq!(inspected.helper, Some(helper));
+        assert_eq!(inspected.helpers[0].path, helper);
         inspected.check_version("3.0.3").await;
         assert!(
             inspected
@@ -457,20 +515,38 @@ mod tests {
         let owned_helper = bin.join("git-remote-nostr");
         fs::write(&owned_helper, "#!/bin/sh\necho v2.6.1\n").unwrap();
         fs::set_permissions(&owned_helper, fs::Permissions::from_mode(0o755)).unwrap();
-        let mut inspected = inspect_with_path(&bin.join("ngit"), &path).await.unwrap();
+        // A shadowing Grasp helper matters to the running release, but a
+        // downgrade to the original two-binary layout only needs Nostr.
+        let modern = inspect_with_path(
+            &bin.join("ngit"),
+            &path,
+            release_has_grasp_helper("3.3.0").unwrap(),
+        )
+        .await
+        .unwrap();
+        assert!(modern.conflict);
+        let mut inspected = inspect_with_path(
+            &bin.join("ngit"),
+            &path,
+            release_has_grasp_helper("3.2.0").unwrap(),
+        )
+        .await
+        .unwrap();
         assert!(!inspected.conflict);
         inspected.check_version("3.0.3").await;
         assert!(!inspected.warnings.is_empty());
         fs::remove_file(&owned_helper).unwrap();
-        let inspected = inspect_with_path(&bin.join("ngit"), &path).await.unwrap();
+        let inspected = inspect_with_path(&bin.join("ngit"), &path, false)
+            .await
+            .unwrap();
         assert!(
             !inspected.conflict,
             "an owned missing helper can be repaired"
         );
-        assert!(inspected.helper.is_none());
+        assert!(inspected.helpers.is_empty());
         assert!(!inspected.warnings.is_empty());
         assert!(
-            inspect_with_path(&bin.join("ngit"), OsStr::new("."))
+            inspect_with_path(&bin.join("ngit"), OsStr::new("."), false)
                 .await
                 .is_err()
         );
@@ -480,7 +556,8 @@ mod tests {
         let Some(current) = env::var_os("NGIT_TEST_CONSOLIDATE") else {
             return;
         };
-        let result = consolidate(Path::new(&current), "3.0.3").await;
+        let target = env::var("NGIT_TEST_TARGET_VERSION").unwrap();
+        let result = consolidate(Path::new(&current), &target).await;
         if env::var_os("NGIT_TEST_EXPECT_FAILURE").is_some() {
             assert!(result.is_err());
         } else {
@@ -492,6 +569,10 @@ mod tests {
     fn consolidation_removes_only_verified_files_and_rolls_back_conflicts() {
         for scenario in [
             "success",
+            "legacy with unrelated grasp",
+            "owned grasp conflict",
+            "unowned grasp conflict",
+            "another grasp helper",
             "invalid receipt",
             "another helper",
             "locked",
@@ -505,20 +586,47 @@ mod tests {
             for dir in [&retained, &obsolete, &third] {
                 fs::create_dir(dir).unwrap();
             }
-            for (dir, version) in [(&retained, "3.0.3"), (&obsolete, "2.6.1")] {
-                fs::write(
-                    dir.join(RECEIPT),
-                    format!(r#"{{"schema":1,"method":"standalone","version":"{version}"}}"#),
-                )
-                .unwrap();
-                for (name, prefix) in [("ngit", "ngit "), ("git-remote-nostr", "v")] {
+            let modern = matches!(
+                scenario,
+                "owned grasp conflict" | "unowned grasp conflict" | "another grasp helper"
+            );
+            let target = if modern { "3.3.0" } else { "3.0.3" };
+            let owns_grasp = matches!(scenario, "owned grasp conflict" | "another grasp helper");
+            let old_version = if modern { target } else { "2.6.1" };
+            for (dir, version, owns_helper) in [
+                (&retained, target, modern),
+                (&obsolete, old_version, owns_grasp),
+            ] {
+                let mut receipt =
+                    serde_json::json!({"schema": 1, "method": "standalone", "version": version});
+                if owns_helper {
+                    receipt["grasp_helper"] = true.into();
+                }
+                fs::write(dir.join(RECEIPT), receipt.to_string()).unwrap();
+                for name in std::iter::once("ngit").chain(helper_names(owns_helper)) {
                     let path = dir.join(name);
+                    let prefix = if name == "ngit" { "ngit " } else { "v" };
                     fs::write(&path, format!("#!/bin/sh\necho '{prefix}{version}'\n")).unwrap();
                     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
                 }
             }
             fs::write(obsolete.join("unrelated"), "keep").unwrap();
             match scenario {
+                "owned grasp conflict" | "unowned grasp conflict" => {
+                    // The Nostr helper resolves to the same inode. Only the Grasp helper conflicts.
+                    fs::remove_file(obsolete.join(NOSTR_HELPER)).unwrap();
+                    fs::hard_link(retained.join(NOSTR_HELPER), obsolete.join(NOSTR_HELPER))
+                        .unwrap();
+                    if !owns_grasp {
+                        fs::copy(retained.join(GRASP_HELPER), obsolete.join(GRASP_HELPER)).unwrap();
+                    }
+                }
+                "legacy with unrelated grasp" => {
+                    fs::write(obsolete.join(GRASP_HELPER), "untouched").unwrap();
+                }
+                "another grasp helper" => {
+                    fs::copy(obsolete.join(GRASP_HELPER), third.join(GRASP_HELPER)).unwrap();
+                }
                 "Cargo metadata" => fs::write(temp.path().join(".crates2.json"), "{}").unwrap(),
                 "invalid receipt" => fs::write(obsolete.join(RECEIPT), "invalid").unwrap(),
                 "another helper" => {
@@ -550,9 +658,14 @@ mod tests {
                     "--nocapture",
                 ])
                 .env("NGIT_TEST_CONSOLIDATE", retained.join("ngit"))
+                .env("NGIT_TEST_TARGET_VERSION", target)
                 .env("PATH", path)
                 .env("GIT_EXEC_PATH", &obsolete);
-            if scenario != "success" {
+            let success = matches!(
+                scenario,
+                "success" | "legacy with unrelated grasp" | "owned grasp conflict"
+            );
+            if !success {
                 child.env("NGIT_TEST_EXPECT_FAILURE", "1");
             }
             let output = assert_cmd::Command::from_std(child)
@@ -561,13 +674,20 @@ mod tests {
                 .unwrap();
             assert!(output.status.success(), "{scenario}: {output:?}");
             for name in ["ngit", "git-remote-nostr", RECEIPT] {
-                assert_eq!(
-                    obsolete.join(name).exists(),
-                    scenario != "success",
-                    "{scenario}: {name}"
-                );
+                assert_eq!(obsolete.join(name).exists(), !success, "{scenario}: {name}");
                 assert!(retained.join(name).exists());
             }
+            assert_eq!(
+                obsolete.join(GRASP_HELPER).exists(),
+                matches!(
+                    scenario,
+                    "legacy with unrelated grasp"
+                        | "unowned grasp conflict"
+                        | "another grasp helper"
+                ),
+                "{scenario}"
+            );
+            assert_eq!(retained.join(GRASP_HELPER).exists(), modern);
             assert!(obsolete.join("unrelated").exists());
         }
     }

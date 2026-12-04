@@ -619,7 +619,7 @@ fn print_repo_info_json(
         .find_remote("origin")
         .ok()
         .and_then(|r| r.url().ok().map(std::string::ToString::to_string))
-        .filter(|u| u.starts_with("nostr://"));
+        .filter(|u| ngit::git::nostr_url::is_repository_url(u));
 
     let grasp_servers: Vec<String> = repo_ref
         .git_server

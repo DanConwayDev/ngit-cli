@@ -36,8 +36,8 @@ or Cargo. It announces Cargo updates and runs
 `cargo install ngit --locked --version VERSION --root ROOT`, preserving the
 original installation root. Cargo output goes to stderr so `ngit update --json`
 remains valid JSON. Cargo failures are reported without switching installation
-methods, and both installed programs must pass their version checks before
-ngit reports success. `--check` never runs Cargo.
+methods. The CLI and each helper shipped by the selected release must pass
+their version checks before ngit reports success. `--check` never runs Cargo.
 
 The updater canonicalizes its own executable before identifying its installation
 method. A standalone receipt takes precedence over the directory name; Cargo
@@ -61,9 +61,10 @@ directory is used. User-level Cargo configuration (`$CARGO_HOME`) still
 applies and is not overridden.
 
 For a standalone update, ngit downloads the asset URL from the signed NIP-82
-event, verifies its SHA-256 and size, extracts both `ngit` and
-`git-remote-nostr`, executes their version checks, and stages rollback copies
-before replacing either binary.
+event, verifies its SHA-256 and size, extracts `ngit` and the remote helpers,
+executes their version checks, and stages rollback copies before replacement.
+When upgrading from v3.2.0 or earlier, rerun the standalone installer to add
+`git-remote-grasp` if the previous updater installed only the original pair.
 
 An update can restore a missing helper when a newer release is available.
 For same-version standalone repairs, rerun the pinned installer. Cargo repairs
@@ -106,13 +107,15 @@ are queryable.
 The installers always use the exact pinned release archive directly. They do
 not call an installed `ngit update`, so installation and repair work even when
 the old CLI lacks that command, its helper is missing, or its relay discovery
-is unavailable. Both binaries are validated in a staging directory before
-replacement. On ordinary replacement errors, the previous binaries and receipt
+is unavailable. The installers validate the CLI and its remote helpers in a
+staging directory before replacement. On ordinary replacement errors, the previous binaries and receipt
 are restored. An installation lock excludes concurrent installers.
 
 ### Existing installations and Cargo choices
 
-A valid standalone receipt allows replacement in the existing directory.
+A standalone receipt covers the CLI and its Nostr helper. Installers that add
+the Grasp helper record `grasp_helper: true` in the receipt so later upgrades,
+downgrades and consolidation can manage that executable too.
 Executable and directory symlinks are resolved when finding that installation.
 For an existing Cargo installation, the installer automatically announces and
 runs a Cargo upgrade, preserving the detected root. This works even when the
@@ -137,9 +140,8 @@ curl -fsSL https://ngit.dev/install.sh | bash -s -- --method standalone
 The standalone copy normally goes into `~/.local/bin`. The Cargo binaries and
 Cargo's installation records stay intact. Follow the printed PATH command to
 make the standalone copy active, and keep that setting in your shell startup
-file. The installer checks both `ngit` and `git-remote-nostr`; either can be
-masked by an older copy. Removing the Cargo copy later with `cargo uninstall
-ngit` is optional (reuse its custom `--root`, if applicable).
+file. The installer checks which CLI and remote helpers Git and the shell select.
+Removing the Cargo copy later with `cargo uninstall ngit` is optional (reuse its custom `--root`, if applicable).
 
 Use `--install-dir /absolute/path` to choose a different standalone directory.
 An existing unreceipted executable in that directory is never overwritten;
@@ -149,8 +151,12 @@ This also applies to package-manager and source-built installations.
 ### Repair and version policy
 
 Rerun the installer to repair a missing helper or reinstall the pinned stable
-release. For an invalid standalone receipt, use `--repair`; combine it with
-`--install-dir` when the intended installation is not the active `ngit` on PATH.
+release. For an invalid standalone receipt, `--repair` (`-Repair` on Windows)
+authorizes replacing the receipt and all three executables in the selected
+directory (`ngit`, `git-remote-nostr`, and `git-remote-grasp`). Use `--install-dir`
+to select the directory explicitly. A valid legacy receipt covers the original
+two executables. Move any independently installed `git-remote-grasp` out of
+that directory before upgrading it.
 A missing receipt does not authorize replacement of existing binaries: choose
 a separate directory. Unknown receipt schemas require explicit repair, too.
 
@@ -211,8 +217,8 @@ file-lock and terminal behaviour still require Windows verification.
 
 ## Conflicting installations
 
-The installer and `ngit update` check both the active `ngit` and the helper Git
-would select in the current environment. Git searches its own executable
+The installer and `ngit update` check the active `ngit` and the remote helpers
+Git would select for the installed release. Git searches its own executable
 directory before PATH, so an old helper there can remain active even after a
 successful update elsewhere. Diagnostics run even when ngit is already current. If lookup cannot be verified
 (for example, Git is unavailable or PATH contains relative or empty entries),
@@ -229,7 +235,7 @@ when Git's exec-path points at another complete standalone installation.
 
 When both installations have valid standalone receipts and complete matching
 binaries, the installer and updater retain the active ngit installation and
-consolidate the other copy automatically. They verify the retained pair, lock
+consolidate the other copy automatically. They verify the retained binaries, lock
 both directories, move only the old binaries and receipt aside, and check Git's
 selection before deleting those files. Unrelated files and directories remain.
 If another conflict is exposed, the old files are restored. If restoration

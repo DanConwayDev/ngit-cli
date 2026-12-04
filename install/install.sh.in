@@ -15,7 +15,8 @@ NGIT_ASSET_MANIFEST
 )
 
 RECEIPT_FILENAME='.ngit-install-receipt.json'
-BINARIES='ngit git-remote-nostr'
+HELPERS='git-remote-nostr git-remote-grasp'
+BINARIES="ngit $HELPERS"
 FORCE_STANDALONE=0
 INSTALL_METHOD=auto
 INSTALL_DIR=''
@@ -70,7 +71,7 @@ parse_arguments() {
                 printf '%s\n' '  --method cargo       upgrade the existing Cargo installation through Cargo'
                 printf '%s\n' '  --method standalone  install a separate standalone copy when another tool owns ngit'
                 printf '%s\n' '  --install-dir DIR    choose the standalone directory (absolute path)'
-                printf '%s\n' '  --repair             replace an invalid receipt in the selected directory'
+                printf '%s\n' '  --repair             replace an invalid receipt, ngit, git-remote-nostr and git-remote-grasp in the selected directory'
                 printf '%s\n' '  --allow-downgrade    permit replacing a newer or unrecognized version'
                 printf '%s\n' '  --standalone  use the static musl archive on x86_64 NixOS instead of Nix'
                 exit 0
@@ -182,7 +183,7 @@ canonical_path() {
 valid_receipt() {
     # Accept the installer's schema, regardless of whitespace or field order.
     # Unknown schema/fields require explicit repair rather than implicit adoption.
-    [ -f "$1/$RECEIPT_FILENAME" ] && awk '
+    [ -f "$1/$RECEIPT_FILENAME" ] && awk -v require_grasp="${2:-0}" '
         { text = text $0 }
         END {
             compact = ""
@@ -200,9 +201,11 @@ valid_receipt() {
                 if (fields[i] == "\"schema\":1") schema++
                 else if (fields[i] == "\"method\":\"standalone\"") method++
                 else if (fields[i] ~ /^"version":"[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]+)?"$/) version++
+                else if (fields[i] == "\"grasp_helper\":true") { marker++; grasp = 1 }
+                else if (fields[i] == "\"grasp_helper\":false") marker++
                 else exit 1
             }
-            exit !(schema == 1 && method == 1 && version == 1)
+            exit !(schema == 1 && method == 1 && version == 1 && marker <= 1 && (!require_grasp || grasp))
         }
     ' "$1/$RECEIPT_FILENAME"
 }
@@ -225,7 +228,7 @@ probe_output() {
 }
 
 # Query Git's helper search path, not just the interactive shell's PATH.
-inspect_git_helper() {
+inspect_git_path() {
     # Git may change to the repository root before launching its helper.
     # Relative PATH entries cannot be verified against a future Git invocation.
     local entry remaining
@@ -235,7 +238,6 @@ inspect_git_helper() {
         case "$entry" in /*) ;; *) warn 'Cannot verify Git helper: PATH contains relative or empty entries'; return 1 ;; esac
         case "$remaining" in *:*) remaining=${remaining#*:} ;; *) break ;; esac
     done
-    ngit_helper=''
     ngit_git_path=$PATH
     if command_exists git; then
         ngit_exec_path=$(probe_output git --exec-path) || { warn 'Cannot verify Git helper: Git exec-path lookup failed'; return 1; }
@@ -246,33 +248,39 @@ inspect_git_helper() {
         warn 'Git is not installed; helper selection cannot be verified until Git is installed.'
         return 1
     fi
-    ngit_helper=$(PATH="$ngit_git_path" command -v git-remote-nostr || true)
-    ngit_helper_path=$ngit_helper
-    if [ -n "$ngit_helper" ]; then
-        ngit_helper=$(canonical_path "$ngit_helper") || { warn 'Cannot resolve Git helper'; return 1; }
-    fi
+}
+
+selected_helper() {
+    PATH="$ngit_git_path" command -v "$1" || true
 }
 
 check_existing_pair() {
+    local name path selected other conflict=0
     ngit_obsolete=
-    inspect_git_helper || return 0
-    [ -n "$ngit_helper" ] || return 0
-    if [ -z "$ngit_existing_dir" ] || {
-        [ "$ngit_helper" != "$ngit_existing_dir/git-remote-nostr" ] &&
-        [ ! "$ngit_helper" -ef "$ngit_existing_dir/git-remote-nostr" ];
-    }; then
-        ngit_other=$(dirname "$ngit_helper")
+    inspect_git_path || return 0
+    for name in $HELPERS; do
+        path=$(selected_helper "$name")
+        [ -n "$path" ] || continue
+        selected=$(canonical_path "$path") || { warn "Cannot resolve $name"; ngit_obsolete=; return 0; }
+        if [ -n "$ngit_existing_dir" ] && [ "$selected" -ef "$ngit_existing_dir/$name" ]; then continue; fi
+        other=$(dirname "$selected")
         if [ -n "$ngit_existing_dir" ] && standalone_pair "$ngit_existing_dir" &&
-            [ ! -L "$ngit_helper_path" ] && standalone_pair "$ngit_other" &&
-            { [ -z "$INSTALL_DIR" ] || [ "$INSTALL_DIR" = "$ngit_existing_dir" ]; }; then
-            check_downgrade "$ngit_other/ngit"
-            ngit_obsolete=$ngit_other
-            info "Will consolidate standalone $ngit_other into $ngit_existing_dir after verifying the update"
-            return 0
+            [ ! -L "$path" ] && standalone_pair "$other" &&
+            { [ "$name" != git-remote-grasp ] || valid_receipt "$other" 1; } &&
+            { [ -z "$INSTALL_DIR" ] || [ "$INSTALL_DIR" = "$ngit_existing_dir" ]; } &&
+            { [ -z "$ngit_obsolete" ] || [ "$other" = "$ngit_obsolete" ]; }; then
+            check_downgrade "$other/ngit"
+            ngit_obsolete=$other
+        else
+            warn "Git selects $selected; active ngit: ${ngit_existing:-not found}"
+            warn 'Update or uninstall the conflicting copy through its owner (Cargo, Nix, or your package manager). Git exec-path takes precedence over PATH.'
+            [ "$INSTALL_METHOD" = standalone ] || fail 'conflicting installation; no files changed. To deliberately install a separate copy, use --method standalone and resolve the conflict before using Git.'
+            conflict=1
         fi
-        warn "Git selects $ngit_helper; active ngit: ${ngit_existing:-not found}"
-        warn 'Update or uninstall the conflicting copy through its owner (Cargo, Nix, or your package manager). Git exec-path takes precedence over PATH.'
-        [ "$INSTALL_METHOD" = standalone ] || fail 'conflicting installation; no files changed. To deliberately install a separate copy, use --method standalone and resolve the conflict before using Git.'
+    done
+    if [ "$conflict" -eq 1 ]; then ngit_obsolete=; fi
+    if [ -n "$ngit_obsolete" ]; then
+        info "Will consolidate standalone $ngit_obsolete into $ngit_existing_dir after verifying the update"
     fi
 }
 
@@ -282,10 +290,14 @@ standalone_pair() {
     case "$directory/" in /nix/store/*) return 1 ;; esac
     [ ! -e "$(dirname "$directory")/.crates.toml" ] && [ ! -e "$(dirname "$directory")/.crates2.json" ] || return 1
     valid_receipt "$directory" || return 1
-    for name in ngit git-remote-nostr "$RECEIPT_FILENAME"; do
+    for name in $BINARIES "$RECEIPT_FILENAME"; do
+        if [ "$name" = git-remote-grasp ] && ! valid_receipt "$directory" 1; then continue; fi
         [ -f "$directory/$name" ] && [ ! -L "$directory/$name" ] || return 1
     done
     old_version=$(awk -F '"' '{ for(i=1;i<=NF;i++) if($i=="version") {print $(i+2); exit} }' "$directory/$RECEIPT_FILENAME")
+    if valid_receipt "$directory" 1; then
+        [ "$(probe_output "$directory/git-remote-grasp" --version)" = "v$old_version" ] || return 1
+    fi
     [ "$(probe_output "$directory/ngit" --version)" = "ngit $old_version" ] &&
         [ "$(probe_output "$directory/git-remote-nostr" --version)" = "v$old_version" ]
 }
@@ -301,7 +313,7 @@ consolidate_standalone() (
     # shellcheck disable=SC2329
     restore_retired() {
         if [ -n "$backup" ] && [ "$committed" -eq 0 ]; then
-            for name in ngit git-remote-nostr "$RECEIPT_FILENAME"; do
+            for name in $BINARIES "$RECEIPT_FILENAME"; do
                 if [ -e "$backup/$name" ]; then
                     mv "$backup/$name" "$ngit_obsolete/$name" || { recovery_failed=1; warn "Restore $backup/$name manually"; }
                 fi
@@ -316,14 +328,19 @@ consolidate_standalone() (
     standalone_pair "$ngit_obsolete" || fail 'obsolete receipt or binaries changed; old files preserved'
     check_downgrade "$ngit_obsolete/ngit"
     backup=$(mktemp -d "$ngit_obsolete/.ngit-retired.XXXXXX") || fail 'cannot stage obsolete installation'
-    for name in ngit git-remote-nostr "$RECEIPT_FILENAME"; do
+    for name in $BINARIES "$RECEIPT_FILENAME"; do
+        if [ "$name" = git-remote-grasp ] && ! valid_receipt "$ngit_obsolete" 1; then continue; fi
         mv "$ngit_obsolete/$name" "$backup/$name" || fail 'cannot retire old installation; restoring its files'
     done
-    selected=$(inspect_git_helper && printf '%s' "$ngit_helper") || fail 'cannot verify Git selection; restoring old installation'
-    active=$(canonical_path "$(command -v ngit)") || fail 'cannot verify active ngit; restoring old installation'
-    [ "$selected" -ef "$ngit_dir/git-remote-nostr" ] && [ "$active" -ef "$ngit_dir/ngit" ] || fail 'another installation still takes precedence; restoring old installation'
+    inspect_git_path || fail 'cannot verify Git selection; restoring old installation'
+    active=$(command -v ngit) || fail 'cannot verify active ngit; restoring old installation'
+    [ "$active" -ef "$ngit_dir/ngit" ] || fail 'another ngit still takes precedence; restoring old installation'
+    for name in $HELPERS; do
+        selected=$(selected_helper "$name")
+        [ "$selected" -ef "$ngit_dir/$name" ] || fail "another $name still takes precedence; restoring old installation"
+    done
     committed=1
-    rm "$backup/ngit" "$backup/git-remote-nostr" "$backup/$RECEIPT_FILENAME" || fail "Consolidated successfully; remove remaining retired files in $backup manually"
+    rm -f "$backup/ngit" "$backup/git-remote-nostr" "$backup/git-remote-grasp" "$backup/$RECEIPT_FILENAME" || fail "Consolidated successfully; remove remaining retired files in $backup manually"
     info "Removed obsolete standalone files from $ngit_obsolete; Git selects $ngit_dir"
 )
 
@@ -360,6 +377,8 @@ check_destination() {
     if [ -e "$ngit_dir/$RECEIPT_FILENAME" ] || [ -L "$ngit_dir/$RECEIPT_FILENAME" ]; then
         if ! valid_receipt "$ngit_dir"; then
             [ "$REPAIR" -eq 1 ] || fail 'invalid installer receipt; use --repair --install-dir DIR to repair this standalone installation'
+        elif ! valid_receipt "$ngit_dir" 1 && { [ -e "$ngit_dir/git-remote-grasp" ] || [ -L "$ngit_dir/git-remote-grasp" ]; }; then
+            fail "the existing receipt does not own $ngit_dir/git-remote-grasp; choose a separate --install-dir or move the other helper"
         fi
     else
         for ngit_binary in $BINARIES; do
@@ -397,20 +416,22 @@ report_path() {
     hash -r
     # A failed diagnostic after replacement must not turn a successful update
     # into an apparent installation failure.
-    if ! ngit_helper=$(inspect_git_helper && printf '%s' "$ngit_helper"); then
+    if ! inspect_git_path; then
         warn 'Installation completed, but Git helper selection could not be verified.'
         return 0
     fi
     for ngit_binary in $BINARIES; do
-        ngit_active=$(command -v "$ngit_binary" || true)
-        if [ "$ngit_binary" = git-remote-nostr ]; then ngit_active=$ngit_helper; fi
+        case "$ngit_binary" in
+            git-remote-*) ngit_active=$(selected_helper "$ngit_binary") ;;
+            *) ngit_active=$(command -v "$ngit_binary" || true) ;;
+        esac
         ngit_resolved=''
         if [ -n "$ngit_active" ]; then
             ngit_resolved=$(canonical_path "$ngit_active" || true)
         fi
         if [ "$ngit_resolved" != "$ngit_dir/$ngit_binary" ] && [ ! "$ngit_resolved" -ef "$ngit_dir/$ngit_binary" ]; then
             warn "$ngit_binary selected: ${ngit_active:-not found}; installed copy: $ngit_dir/$ngit_binary"
-            if [ "$ngit_binary" = git-remote-nostr ]; then
+            if [ "$ngit_binary" != ngit ]; then
                 warn 'If this helper is in Git exec-path, changing PATH is insufficient: update or uninstall that copy through its owner.'
             fi
             # Keep $PATH literal for the command the user will run.
@@ -462,6 +483,8 @@ install_binaries() {
     [ "$ngit_reported" = "ngit $VERSION" ] || fail 'release ngit reported an unexpected version'
     ngit_remote_reported=$("$ngit_stage/new/git-remote-nostr" --version) || fail 'release git-remote-nostr failed its version check'
     [ "$ngit_remote_reported" = "v$VERSION" ] || fail 'release git-remote-nostr reported an unexpected version'
+    ngit_remote_reported=$("$ngit_stage/new/git-remote-grasp" --version) || fail 'release git-remote-grasp failed its version check'
+    [ "$ngit_remote_reported" = "v$VERSION" ] || fail 'release git-remote-grasp reported an unexpected version'
     write_receipt "$ngit_stage/new"
     for ngit_binary in $BINARIES "$RECEIPT_FILENAME"; do
         if [ -e "$ngit_dir/$ngit_binary" ] || [ -L "$ngit_dir/$ngit_binary" ]; then
@@ -476,6 +499,8 @@ install_binaries() {
     [ "$ngit_reported" = "ngit $VERSION" ] || fail 'installed ngit reported an unexpected version'
     ngit_remote_reported=$("$ngit_dir/git-remote-nostr" --version) || fail 'installed git-remote-nostr failed its version check'
     [ "$ngit_remote_reported" = "v$VERSION" ] || fail 'installed git-remote-nostr reported an unexpected version'
+    ngit_remote_reported=$("$ngit_dir/git-remote-grasp" --version) || fail 'installed git-remote-grasp failed its version check'
+    [ "$ngit_remote_reported" = "v$VERSION" ] || fail 'installed git-remote-grasp reported an unexpected version'
     ngit_committed=1
 }
 
@@ -483,7 +508,7 @@ write_receipt() {
     ngit_receipt_dir=$1
     ngit_temporary="$ngit_receipt_dir/$RECEIPT_FILENAME.tmp.$$"
     umask 022
-    printf '{\n  "schema": 1,\n  "method": "standalone",\n  "version": "%s"\n}\n' \
+    printf '{\n  "schema": 1,\n  "method": "standalone",\n  "version": "%s",\n  "grasp_helper": true\n}\n' \
         "$VERSION" >"$ngit_temporary"
     mv "$ngit_temporary" "$ngit_receipt_dir/$RECEIPT_FILENAME"
 }
@@ -569,7 +594,7 @@ EOF
         *) fail "unsupported release archive $ngit_filename ($ngit_mime)" ;;
     esac
 
-    info "Installing ngit and git-remote-nostr to $ngit_dir"
+    info "Installing ngit and its Git remote helpers to $ngit_dir"
     install_binaries
     info "Installed ngit v$VERSION to $ngit_dir"
     consolidate_standalone

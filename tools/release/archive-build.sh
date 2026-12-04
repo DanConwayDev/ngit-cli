@@ -44,7 +44,7 @@ if [[ $target == universal-apple-darwin ]]; then
     cargo build "${build_args[@]}" --target "$arch-apple-darwin"
   done
   mkdir -p "$CARGO_TARGET_DIR/$target/release"
-  for binary in ngit git-remote-nostr; do
+  for binary in ngit git-remote-nostr git-remote-grasp; do
     lipo -create "$CARGO_TARGET_DIR/aarch64-apple-darwin/release/$binary" \
       "$CARGO_TARGET_DIR/x86_64-apple-darwin/release/$binary" \
       -output "$CARGO_TARGET_DIR/$target/release/$binary"

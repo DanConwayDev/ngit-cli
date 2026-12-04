@@ -102,6 +102,16 @@ impl fmt::Display for NostrUrlDecoded {
 
 static INCORRECT_NOSTR_URL_FORMAT_ERROR: &str = "incorrect nostr git url format. try nostr://naddr123, nostr://npub123/my-repo, nostr://domain.example/path, or nostr://ssh/npub123/relay.damus.io/my-repo";
 
+/// Recognize repository remotes handled by ngit.
+pub fn is_repository_url(url: &str) -> bool {
+    repository_url_path(url).is_some()
+}
+
+fn repository_url_path(url: &str) -> Option<&str> {
+    url.strip_prefix("nostr://")
+        .or_else(|| url.strip_prefix("grasp://"))
+}
+
 impl NostrUrlDecoded {
     pub async fn parse_and_resolve(url: &str, git_repo: &Option<&Repo>) -> Result<Self> {
         Self::parse_and_resolve_with_nip_ad_origin(url, git_repo, None).await
@@ -117,9 +127,8 @@ impl NostrUrlDecoded {
         let mut relays = vec![];
         let mut nip05 = None;
 
-        if !url.starts_with("nostr://") {
-            bail!("nostr git url must start with nostr://");
-        }
+        let path = repository_url_path(url)
+            .context("nostr git url must start with nostr:// or grasp://")?;
         // process get url parameters if present
         for (name, value) in Url::parse(url)?.query_pairs() {
             if name.contains("relay") {
@@ -148,12 +157,7 @@ impl NostrUrlDecoded {
             }
         }
 
-        let mut parts: Vec<&str> = url[8..]
-            .split('?')
-            .next()
-            .unwrap_or("")
-            .split('/')
-            .collect();
+        let mut parts: Vec<&str> = path.split('?').next().unwrap_or("").split('/').collect();
 
         // extract optional protocol
         if protocol.is_none() {

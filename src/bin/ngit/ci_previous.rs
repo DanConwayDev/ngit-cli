@@ -253,7 +253,7 @@ async fn branch_candidates(
     let nostr_remote = repo
         .git_repo
         .find_remote(&remote)
-        .is_ok_and(|r| r.url().is_ok_and(|url| url.starts_with("nostr://")));
+        .is_ok_and(|r| r.url().is_ok_and(ngit::git::nostr_url::is_repository_url));
     if !nostr_remote {
         return Ok(Candidates::unavailable(
             "Upstream publication was not refreshed from Nostr; no previous tip inferred.",

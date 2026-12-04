@@ -56,10 +56,19 @@ jobs:
             export PATH="$zig_bin_dir:$PATH"
           fi
           python tools/release/build-openssl.py '${{ matrix.target }}' --env-file "$GITHUB_ENV"
+      - name: Read binary targets from the selected source
+        id: targets
+        shell: bash
+        run: |
+          python - <<'PYTHON' >> "$GITHUB_OUTPUT"
+          import pathlib, tomllib
+          manifest = tomllib.loads(pathlib.Path("Cargo.toml").read_text())
+          print("bins=" + ",".join(target["name"] for target in manifest["bin"]))
+          PYTHON
       - id: release-archive
         uses: taiki-e/upload-rust-binary-action@v1
         with:
-          bin: ngit,git-remote-nostr
+          bin: ${{ steps.targets.outputs.bins }}
           target: ${{ matrix.target }}
           features: vendored-openssl
           build-tool: ${{ matrix.build-tool }}

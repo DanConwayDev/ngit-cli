@@ -1,9 +1,6 @@
-//! Implementation of the `git-remote-nostr` remote helper.
-//!
-//! Git discovers remote helpers by executable name, so a separate
-//! `git-remote-nostr` executable still exists — but it is a thin
-//! launcher (`src/bin/git_remote_nostr.rs`) that re-invokes `ngit`
-//! with the hidden [`INTERNAL_COMMAND`] entry point handled here.
+//! Git invokes `git-remote-nostr` for nostr:// and `git-remote-grasp` for
+//! experimental grasp:// URLs. Both launchers pass their original arguments
+//! to ngit through the hidden [`INTERNAL_COMMAND`] entry point.
 #![allow(clippy::module_name_repetitions)]
 
 use core::str;
@@ -612,6 +609,7 @@ async fn process_args(args: &[String]) -> Result<Option<(Option<String>, NostrUr
             println!(
                 " - clone a nostr repository, or add as a remote, by using the url format nostr://npub123/identifier"
             );
+            println!(" - grasp:// is an experimental alias. See `ngit repo --help` for its scope.");
             println!(
                 " - remote branches beginning with `pr/` are open PRs from contributors; `ngit list` can be used to view all PRs"
             );

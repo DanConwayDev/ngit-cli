@@ -3116,7 +3116,7 @@ async fn resolve_repo_override(git_repo: &Repo, raw: &str) -> Result<ResolvedRep
     }
 
     // 1c. Parse as a nostr:// URL.
-    if raw.starts_with("nostr://") {
+    if crate::git::nostr_url::is_repository_url(raw) {
         let nostr_url = NostrUrlDecoded::parse_and_resolve(raw, &Some(git_repo)).await
             .context("couldn't resolve the repository URL supplied with `--repo`.\nCheck the address and the cause below.")?;
         let remote = find_matching_nostr_remote(&nostr_remotes, &nostr_url.coordinate);
@@ -8940,11 +8940,12 @@ mod tests {
             test_repo
                 .add_remote("origin", &nostr_url(PUBKEY_B_HEX, "my-repo"))
                 .unwrap();
-            let resolved = resolve(&repo, Some(nostr_url(PUBKEY_A_HEX, "my-repo")))
-                .await
-                .unwrap();
-            assert_eq!(resolved.coordinate.public_key, pk(PUBKEY_A_HEX));
-            assert_eq!(resolved.source, RepoCoordinateSource::RepoArgNostrUrl);
+            let url = nostr_url(PUBKEY_A_HEX, "my-repo");
+            for target in [url.replacen("nostr://", "grasp://", 1), url] {
+                let resolved = resolve(&repo, Some(target)).await.unwrap();
+                assert_eq!(resolved.coordinate.public_key, pk(PUBKEY_A_HEX));
+                assert_eq!(resolved.source, RepoCoordinateSource::RepoArgNostrUrl);
+            }
         }
 
         #[tokio::test]
