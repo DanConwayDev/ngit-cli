@@ -98,6 +98,12 @@ use tokio::{
 
 use crate::port::PortReservation;
 
+#[derive(Debug, Default)]
+struct RequestCounts {
+    total: AtomicUsize,
+    nostr_authorized: AtomicUsize,
+}
+
 /// A spawned smart-HTTP git server fronting a tempdir-backed bare repo.
 ///
 /// Drop the value to shut the listener down and reclaim the tempdir.
@@ -112,8 +118,7 @@ pub struct VanillaGitServer {
     /// Bare repo on disk. Lives inside `_temp_dir` — exposed so tests
     /// can install hooks, inspect refs out-of-band, etc.
     repo_path: PathBuf,
-    /// Count of HTTP requests carrying ngit's NIP-98 authorization scheme.
-    nostr_authorization_requests: Arc<AtomicUsize>,
+    request_counts: Arc<RequestCounts>,
     /// Shutdown signal sender. `take()`n in `Drop` (and consumed by `stop`).
     shutdown_tx: Option<oneshot::Sender<()>>,
     /// Accept loop join handle. Awaited by `stop`, aborted by `Drop`.
@@ -279,8 +284,8 @@ impl VanillaGitServer {
 
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
         let serve_repo = Arc::new(repo_path.clone());
-        let nostr_authorization_requests = Arc::new(AtomicUsize::new(0));
-        let serve_nostr_authorization_requests = Arc::clone(&nostr_authorization_requests);
+        let request_counts = Arc::new(RequestCounts::default());
+        let serve_request_counts = Arc::clone(&request_counts);
 
         let handle: JoinHandle<()> = tokio::spawn(async move {
             let mut connections = JoinSet::new();
@@ -290,22 +295,13 @@ impl VanillaGitServer {
                         match accept {
                             Ok((stream, _addr)) => {
                                 let repo = Arc::clone(&serve_repo);
-                                let nostr_authorization_requests =
-                                    Arc::clone(&serve_nostr_authorization_requests);
+                                let request_counts = Arc::clone(&serve_request_counts);
                                 let io = TokioIo::new(stream);
                                 connections.spawn(async move {
                                     let service = service_fn(move |req| {
                                         let repo = Arc::clone(&repo);
-                                        let nostr_authorization_requests =
-                                            Arc::clone(&nostr_authorization_requests);
-                                        async move {
-                                            handle_request(
-                                                req,
-                                                &repo,
-                                                &nostr_authorization_requests,
-                                            )
-                                            .await
-                                        }
+                                        let request_counts = Arc::clone(&request_counts);
+                                        async move { handle_request(req, &repo, &request_counts).await }
                                     });
                                     if let Err(e) = http1::Builder::new()
                                         .serve_connection(io, service)
@@ -349,7 +345,7 @@ impl VanillaGitServer {
             url,
             port,
             repo_path,
-            nostr_authorization_requests,
+            request_counts,
             shutdown_tx: Some(shutdown_tx),
             handle: Some(handle),
             _temp_dir: temp_dir,
@@ -376,11 +372,16 @@ impl VanillaGitServer {
         &self.repo_path
     }
 
+    /// Total incoming HTTP requests, including service discovery.
+    pub fn request_count(&self) -> usize {
+        self.request_counts.total.load(Ordering::SeqCst)
+    }
+
     /// Number of requests that carried an `Authorization: Nostr ...` header.
     /// Public Git-host tests use this to prove ngit did not manufacture
     /// private-repository credentials for a public mirror.
     pub fn nostr_authorization_requests(&self) -> usize {
-        self.nostr_authorization_requests.load(Ordering::SeqCst)
+        self.request_counts.nostr_authorized.load(Ordering::SeqCst)
     }
 
     /// Read the OID that `refs/nostr/<event_id_hex>` resolves to inside this
@@ -459,8 +460,9 @@ impl Drop for VanillaGitServer {
 async fn handle_request(
     req: Request<Incoming>,
     repo_path: &Path,
-    nostr_authorization_requests: &AtomicUsize,
+    request_counts: &RequestCounts,
 ) -> Result<Response<Full<Bytes>>, Infallible> {
+    request_counts.total.fetch_add(1, Ordering::SeqCst);
     if req
         .headers()
         .get("Authorization")
@@ -468,7 +470,9 @@ async fn handle_request(
         .and_then(|value| value.split_whitespace().next())
         .is_some_and(|scheme| scheme.eq_ignore_ascii_case("Nostr"))
     {
-        nostr_authorization_requests.fetch_add(1, Ordering::SeqCst);
+        request_counts
+            .nostr_authorized
+            .fetch_add(1, Ordering::SeqCst);
     }
     let path = req.uri().path().to_string();
     let query = req.uri().query().unwrap_or("").to_string();

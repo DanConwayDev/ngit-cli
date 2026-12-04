@@ -315,3 +315,96 @@ fn extract_clone_url(stdout: &str) -> Option<String> {
     }
     None
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn grasp_remote_never_contacts_an_ordinary_mirror() -> Result<()> {
+    let mut harness = Harness::builder(
+        env!("CARGO_BIN_EXE_ngit"),
+        env!("CARGO_BIN_EXE_git-remote-nostr"),
+    )
+    .with_relay_timeout(test_harness::RelayTimeout::ExpectedFailure)
+    .with_relay("default")
+    .with_grasp_server("repo")
+    .with_vanilla_git_server("mirror")
+    .build()
+    .await?;
+    let relay = harness.relay("default").url().to_string();
+    let (publisher, published) = harness
+        .publish_repo(test_harness::PublishRepoOpts {
+            extra_repo_relays: vec![relay.clone()],
+            ..Default::default()
+        })
+        .await?;
+    let mirror_url = harness.vanilla_git_server("mirror").url().to_string();
+    publisher
+        .git_ok(["push", &mirror_url, "main"], "seed mirror")
+        .await?;
+    let edit = publisher
+        .ngit(["repo", "edit", "--add-additional-clone", &mirror_url])
+        .output()
+        .await?;
+    anyhow::ensure!(
+        edit.status.success(),
+        "announce mirror: {}",
+        String::from_utf8_lossy(&edit.stderr)
+    );
+    let locator = format!(
+        "{}/{}/{}",
+        published.maintainer_npub,
+        urlencoding::encode(&relay),
+        published.identifier
+    );
+    let grasp_url = format!("grasp://{locator}");
+    let nostr_url = format!("nostr://{locator}");
+    let baseline = harness.vanilla_git_server("mirror").request_count();
+    publisher
+        .git_ok(
+            ["commit", "--allow-empty", "-m", "Grasp branch"],
+            "make Grasp-only commit",
+        )
+        .await?;
+    let new_tip = publisher.rev_parse("HEAD").await?;
+    publisher
+        .nostr_push([&grasp_url, "HEAD:refs/heads/grasp-only"])
+        .await?;
+    let online = harness.fresh_repo()?;
+    online
+        .git_ok(
+            ["fetch", &grasp_url, "grasp-only"],
+            "fetch pushed branch from live Grasp",
+        )
+        .await?;
+    assert_eq!(online.rev_parse("FETCH_HEAD").await?, new_tip);
+    assert_eq!(
+        harness.vanilla_git_server("mirror").request_count(),
+        baseline
+    );
+
+    drop(harness.take_grasp("repo").context("missing Grasp server")?);
+    let strict = harness.fresh_repo()?;
+    let fetch = strict.git(["fetch", &grasp_url, "main"]).output().await?;
+    assert!(
+        !fetch.status.success(),
+        "grasp:// fetched after its only Grasp host stopped"
+    );
+    publisher
+        .nostr_push_expecting_failure([&grasp_url, "HEAD:refs/heads/offline"])
+        .await?;
+    let mirror = harness.vanilla_git_server("mirror");
+    assert_eq!(
+        mirror.request_count(),
+        baseline,
+        "grasp:// contacted the ordinary mirror"
+    );
+
+    let general = harness.fresh_repo()?;
+    general
+        .git_ok(["fetch", &nostr_url, "main"], "fetch from surviving mirror")
+        .await?;
+    assert_eq!(
+        general.rev_parse("FETCH_HEAD").await?,
+        published.initial_oid
+    );
+    assert!(mirror.request_count() > baseline);
+    Ok(())
+}

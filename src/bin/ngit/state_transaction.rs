@@ -389,6 +389,16 @@ impl<'a> StateTransaction<'a> {
         let state_events = self.state_events();
         let grasp_relays = if state_events.is_empty() {
             vec![]
+        } else if self.repo_ref.is_grasp_only() {
+            let mut relays = Vec::new();
+            for url in &self.repo_ref.git_server {
+                if let Some(relay) = self.repo_ref.advertised_grasp_relay(url) {
+                    if !relays.contains(&relay) {
+                        relays.push(relay);
+                    }
+                }
+            }
+            relays
         } else {
             grasp_server_relay_urls(&self.repo_ref.git_server)
         };
@@ -461,6 +471,7 @@ impl<'a> StateTransaction<'a> {
             self.state.is_some(),
             &self.initial_state_publish.results,
             &self.force_policy,
+            Some(self.repo_ref).filter(|repo| repo.is_grasp_only()),
         );
         self.refspecs_dropped_by_policy = refspecs_dropped_by_policy;
 
@@ -618,6 +629,7 @@ fn eligible_git_servers(
     has_state_event: bool,
     initial_state_relay_results: &[RelayPublishOutcome],
     force_policy: &ServerForcePolicy,
+    grasp_only_repo: Option<&RepoRef>,
 ) -> (Vec<(String, Vec<String>)>, DroppedRefspecs) {
     let mut eligible = vec![];
     let mut dropped_by_policy = DroppedRefspecs::new();
@@ -648,7 +660,9 @@ fn eligible_git_servers(
             }
             kept
         };
-        if is_grasp_server_clone_url(&git_server_url) && has_state_event {
+        if has_state_event
+            && (grasp_only_repo.is_some() || is_grasp_server_clone_url(&git_server_url))
+        {
             // Fail closed: git data must not reach a paired GRASP server
             // unless its relay explicitly accepted the staged state event.
             // A missing result — the relay URL could not be derived,
@@ -656,16 +670,19 @@ fn eligible_git_servers(
             // outright — counts as rejection, because pushing anyway
             // would create git data whose state the relay will never
             // announce.
+            let relay_url = match grasp_only_repo {
+                Some(repo) => repo
+                    .advertised_grasp_relay(&git_server_url)
+                    .map(|relay| relay.to_string()),
+                None => format_grasp_server_url_as_relay_url(&git_server_url).ok(),
+            };
             let relay_outcomes: Vec<&RelayPublishOutcome> =
-                format_grasp_server_url_as_relay_url(&git_server_url).map_or_else(
-                    |_| vec![],
-                    |relay_url| {
-                        initial_state_relay_results
-                            .iter()
-                            .filter(|outcome| relay_urls_match(&outcome.relay, &relay_url))
-                            .collect()
-                    },
-                );
+                relay_url.map_or_else(Vec::new, |relay_url| {
+                    initial_state_relay_results
+                        .iter()
+                        .filter(|outcome| relay_urls_match(&outcome.relay, &relay_url))
+                        .collect()
+                });
             if !relay_outcomes
                 .iter()
                 .any(|outcome| outcome.accepted_by_relay())
@@ -1396,6 +1413,7 @@ mod tests {
                 true,
                 &[],
                 &ServerForcePolicy::ForceRealignAll,
+                None,
             );
 
             assert!(servers.is_empty());
@@ -1431,6 +1449,7 @@ mod tests {
                     "blocked: replaced by a newer event",
                 )],
                 &ServerForcePolicy::ForceRealignAll,
+                None,
             );
 
             assert!(servers.is_empty());
@@ -1448,6 +1467,7 @@ mod tests {
                 // paired relay
                 &[RelayPublishOutcome::accepted("wss://other.example")],
                 &ServerForcePolicy::ForceRealignAll,
+                None,
             );
 
             assert!(servers.is_empty());

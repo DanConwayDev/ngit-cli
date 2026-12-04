@@ -116,6 +116,10 @@ pub(super) async fn run_push(
         )
     };
 
+    if repo_ref.is_grasp_only() && list_outputs.is_empty() {
+        bail!("failed to connect to the repository's paired Grasp servers");
+    }
+
     apply_force_with_lease(
         &mut git_state_refspecs,
         &mut proposal_refspecs,
@@ -1100,7 +1104,7 @@ async fn generate_patches_or_pr_event_or_pr_updates(
     let parent_is_pr = root_proposal.is_some_and(|proposal| proposal.kind.eq(&KIND_PULL_REQUEST));
     let commits_too_big = git_repo.are_commits_too_big_for_patches(ahead);
     let has_submodules = git_repo.do_commits_contain_submodules(ahead);
-    let repo_has_grasp_server = !repo_ref.grasp_servers().is_empty();
+    let repo_has_grasp_server = repo_ref.is_grasp_only() || !repo_ref.grasp_servers().is_empty();
     let use_pr = parent_is_pr
         || commits_too_big
         || has_submodules

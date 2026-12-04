@@ -506,6 +506,9 @@ pub async fn run(args: &[String]) -> Result<()> {
     }
 
     repo_ref.set_nostr_git_url(decoded_nostr_url.clone());
+    if decoded_nostr_url.is_grasp_only() {
+        repo_ref.retain_paired_grasp_servers()?;
+    }
 
     let mut pending_command = Some(pending_command);
     loop {
@@ -609,7 +612,7 @@ async fn process_args(args: &[String]) -> Result<Option<(Option<String>, NostrUr
             println!(
                 " - clone a nostr repository, or add as a remote, by using the url format nostr://npub123/identifier"
             );
-            println!(" - grasp:// is an experimental alias. See `ngit repo --help` for its scope.");
+            println!(" - grasp:// requires Grasp hosting. See `ngit repo --help` for its scope.");
             println!(
                 " - remote branches beginning with `pr/` are open PRs from contributors; `ngit list` can be used to view all PRs"
             );

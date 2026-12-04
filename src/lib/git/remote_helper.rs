@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     collections::HashMap,
     ffi::{OsStr, OsString},
     io::{self, Read},
@@ -6,7 +7,7 @@ use std::{
     thread,
 };
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use console::Term;
 
 use super::Repo;
@@ -94,6 +95,9 @@ fn configure_onion_git(command: &mut Command, url: &str, proxy: std::net::Socket
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("no_proxy", "")
         .env("NO_PROXY", "");
+}
+
+fn configure_git_http_authorization(command: &mut Command, url: &str) {
     if let Some(header) = crate::git_http_auth::authorization_for_url(url) {
         command
             .arg(format!(
@@ -103,17 +107,66 @@ fn configure_onion_git(command: &mut Command, url: &str, proxy: std::net::Socket
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Transport {
+    Git,
+    Anonymous,
+    Grasp,
+}
+
+impl Transport {
+    fn clone_url(self, url: &str) -> Result<Cow<'_, str>> {
+        if self == Self::Grasp {
+            // Git and the announcement pairing check must use the same
+            // canonical path, including when the URL contains dot segments.
+            Ok(Cow::Owned(parse_grasp_http(url)?.into()))
+        } else {
+            Ok(Cow::Borrowed(url))
+        }
+    }
+
+    pub(crate) fn onion(dont_authenticate: bool) -> Self {
+        if dont_authenticate {
+            Self::Anonymous
+        } else {
+            Self::Git
+        }
+    }
+}
+
+pub(crate) fn parse_grasp_http(url: &str) -> Result<nostr::prelude::Url> {
+    let parsed = nostr::prelude::Url::parse(url).context("invalid Grasp HTTP clone URL")?;
+    ensure!(
+        matches!(parsed.scheme(), "http" | "https")
+            && parsed.has_host()
+            && parsed.username().is_empty()
+            && parsed.password().is_none()
+            && parsed.query().is_none()
+            && parsed.fragment().is_none()
+            && !url.contains('\\')
+            && !url.chars().any(char::is_whitespace)
+            && url
+                .split_once("://")
+                .is_some_and(|(_, rest)| !rest.starts_with('/')
+                    && !rest.split('/').next().unwrap_or_default().contains('@')),
+        "grasp:// requires an HTTP(S) clone URL without credentials, query or fragment"
+    );
+    Ok(parsed)
+}
+
 pub(crate) fn list(
     repo: &Repo,
     url: &str,
-    dont_authenticate: bool,
+    transport: Transport,
 ) -> Result<HashMap<String, String>> {
+    let endpoint = transport.clone_url(url)?;
+    let url = endpoint.as_ref();
     let mut args = vec!["ls-remote", "--symref"];
     if is_quiet() {
         args.push("--quiet");
     }
     args.extend(["--", url]);
-    let output = run_git(repo, url, args, None, dont_authenticate)?;
+    let output = run_git(repo, url, args, None, transport)?;
     ensure_success("list", url, &output)?;
     parse_ls_remote(std::str::from_utf8(&output.stdout).context("Git returned non-UTF-8 refs")?)
 }
@@ -123,8 +176,10 @@ pub(crate) fn fetch(
     url: &str,
     refspecs: &[String],
     term: &Term,
-    dont_authenticate: bool,
+    transport: Transport,
 ) -> Result<()> {
+    let endpoint = transport.clone_url(url)?;
+    let url = endpoint.as_ref();
     let mut args = vec![
         OsString::from("fetch"),
         OsString::from("--no-tags"),
@@ -133,12 +188,17 @@ pub(crate) fn fetch(
         OsString::from("--"),
         OsString::from(url),
     ];
+    if transport == Transport::Grasp {
+        // Git's infinite depth requests full history through upload-pack.
+        // Dumb HTTP refuses depth before it can follow remote object alternates.
+        args.insert(1, OsString::from("--depth=2147483647"));
+    }
     if is_quiet() {
         args.insert(1, OsString::from("--quiet"));
     }
     args.extend(refspecs.iter().map(OsString::from));
 
-    let output = run_git(repo, url, args, Some(term), dont_authenticate)?;
+    let output = run_git(repo, url, args, Some(term), transport)?;
     ensure_success("fetch", url, &output)
 }
 
@@ -149,7 +209,10 @@ pub(crate) fn push(
     term: &Term,
     push_options: &[&str],
     ssh_key_file: Option<&str>,
+    transport: Transport,
 ) -> Result<HashMap<String, Option<String>>> {
+    let endpoint = transport.clone_url(url)?;
+    let url = endpoint.as_ref();
     let mut args = vec![];
     if let Some(ssh_key_file) = ssh_key_file {
         // Mirror libgit2's `add_ssh_key_from_file` override: use only the
@@ -177,9 +240,25 @@ pub(crate) fn push(
     );
     args.push(OsString::from("--"));
     args.push(OsString::from(url));
-    args.extend(refspecs.iter().map(OsString::from));
+    for refspec in refspecs {
+        if transport == Transport::Grasp {
+            // The isolated HTTP client shares objects, but its refs are private.
+            let (force, refs) = refspec
+                .strip_prefix('+')
+                .map_or(("", refspec.as_str()), |s| ("+", s));
+            let (src, dst) = refs
+                .split_once(':')
+                .context("expected a push source and destination")?;
+            if !src.is_empty() {
+                let oid = repo.git_repo.revparse_single(src)?.id();
+                args.push(format!("{force}{oid}:{dst}").into());
+                continue;
+            }
+        }
+        args.push(refspec.into());
+    }
 
-    let output = run_git(repo, url, args, Some(term), false)?;
+    let output = run_git(repo, url, args, Some(term), transport)?;
     let stdout =
         std::str::from_utf8(&output.stdout).context("Git returned non-UTF-8 push status")?;
     let updates = parse_push_porcelain(stdout, refspecs);
@@ -202,12 +281,64 @@ struct GitOutput {
     stderr: Vec<u8>,
 }
 
+/// Use Git's HTTP client with an isolated config and credential home. The
+/// original object directory remains the destination for fetched packs and
+/// the source for pushes, including in bare repositories and linked worktrees.
+fn configure_grasp_git(command: &mut Command, repo: &Repo, temp: &std::path::Path) -> Result<()> {
+    let dir = temp.join("repo.git");
+    let mut options = git2::RepositoryInitOptions::new();
+    options
+        .bare(true)
+        .external_template(false)
+        .object_format(repo.git_repo.object_format());
+    git2::Repository::init_opts(&dir, &options)?;
+    if let Some(oid) = repo.git_repo.head().ok().and_then(|head| head.target()) {
+        // Preserve the current tip for fetch negotiation.
+        std::fs::write(dir.join("HEAD"), format!("{oid}\n"))?;
+    }
+
+    super::detach_from_inherited_repository(command)
+        .current_dir(temp)
+        .env("GIT_DIR", &dir)
+        .env(
+            "GIT_OBJECT_DIRECTORY",
+            repo.git_repo.commondir().join("objects"),
+        )
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", temp.join("gitconfig"))
+        .env("HOME", temp)
+        .env("USERPROFILE", temp)
+        .env("XDG_CONFIG_HOME", temp)
+        .env("NETRC", temp.join("netrc"))
+        .env("GIT_ALLOW_PROTOCOL", "http:https")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env_remove("GIT_ASKPASS")
+        .env_remove("SSH_ASKPASS")
+        .env_remove("GIT_SSL_CERT")
+        .env_remove("GIT_SSL_KEY")
+        .args([
+            "-c",
+            "credential.helper=",
+            "-c",
+            "credential.interactive=false",
+            "-c",
+            "http.followRedirects=false",
+        ]);
+    if repo.git_repo.is_shallow() {
+        std::fs::copy(
+            repo.git_repo.commondir().join("shallow"),
+            dir.join("shallow"),
+        )?;
+    }
+    Ok(())
+}
+
 fn run_git<I, S>(
     repo: &Repo,
     url: &str,
     args: I,
     term: Option<&Term>,
-    dont_authenticate: bool,
+    transport: Transport,
 ) -> Result<GitOutput>
 where
     I: IntoIterator<Item = S>,
@@ -216,12 +347,31 @@ where
     let git_dir = repo.git_repo.path();
     let current_dir = repo.git_repo.workdir().unwrap_or(git_dir);
     let mut command = Command::new("git");
-    if is_onion_http(url) {
+    let private_dir;
+    if transport == Transport::Grasp {
+        private_dir = tempfile::tempdir()?;
+        configure_grasp_git(&mut command, repo, private_dir.path())?;
+    } else {
+        command
+            .current_dir(current_dir)
+            .env("GIT_DIR", git_dir)
+            .env_remove("GIT_COMMON_DIR");
+        if let Some(worktree) = repo.git_repo.workdir() {
+            command.env("GIT_WORK_TREE", worktree);
+        } else {
+            command.env_remove("GIT_WORK_TREE");
+        }
+    }
+    let onion = is_onion_http(url);
+    if transport == Transport::Grasp || onion {
+        configure_git_http_authorization(&mut command, url);
+    }
+    if onion {
         let addr = crate::client::tor_socks5_proxy_addr().context(
             "no Tor SOCKS5 proxy available for onion Git server; start Tor or set NGIT_TOR_PROXY",
         )?;
         configure_onion_git(&mut command, url, addr);
-        if dont_authenticate {
+        if transport == Transport::Anonymous {
             command
                 .args([
                     "-c",
@@ -238,17 +388,8 @@ where
         // A transport operation should not trigger unrelated background work.
         .args(["-c", "maintenance.auto=false", "-c", "gc.auto=0"])
         .args(args)
-        .current_dir(current_dir)
-        .env("GIT_DIR", git_dir)
-        .env_remove("GIT_COMMON_DIR")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    if let Some(worktree) = repo.git_repo.workdir() {
-        command.env("GIT_WORK_TREE", worktree);
-    } else {
-        command.env_remove("GIT_WORK_TREE");
-    }
-
     let mut child = command
         .spawn()
         .context("failed to run Git for the remote helper; ensure git is installed and on PATH")?;
@@ -583,6 +724,116 @@ mod tests {
         }
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn grasp_transport_ignores_git_credentials_rewrites_redirects_and_alternates()
+    -> Result<()> {
+        use std::sync::{Arc, Mutex};
+
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+        let base = format!("http://{}", listener.local_addr()?);
+        let clone_url = format!("{base}/paired.git");
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let observed = Arc::clone(&requests);
+        let server = tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                let (read, mut write) = socket.into_split();
+                let mut lines = BufReader::new(read).lines();
+                let mut request = Vec::new();
+                while let Some(line) = lines.next_line().await.unwrap() {
+                    if line.is_empty() {
+                        break;
+                    }
+                    request.push(line);
+                }
+                let path = request.first().expect("Git sends an HTTP request");
+                let (status, header, body) = if path.contains("/dumb.git/info/refs") {
+                    (
+                        "200 OK",
+                        "Content-Type: text/plain",
+                        "0123456789012345678901234567890123456789\trefs/heads/main\n",
+                    )
+                } else if path.contains("/dumb.git/HEAD") {
+                    (
+                        "200 OK",
+                        "Content-Type: text/plain",
+                        "ref: refs/heads/main\n",
+                    )
+                } else if path.contains("/paired.git/") {
+                    ("302 Found", "Location: /other.git/info/refs", "")
+                } else {
+                    ("401 Unauthorized", "WWW-Authenticate: Basic realm=git", "")
+                };
+                observed.lock().unwrap().push(request);
+                let response = format!(
+                    "HTTP/1.1 {status}\r\n{header}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                write.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+
+        let repos = Repositories::new()?;
+        let source = Repo::from_path(&repos.source_path)?;
+        let mut config = source.git_repo.config()?;
+        config.set_str("http.extraHeader", "Authorization: Basic arbitrary")?;
+        config.set_str("http.followRedirects", "true")?;
+        config.set_str(&format!("url.{base}/rewritten.git.insteadOf"), &clone_url)?;
+        let credentials = repos._temp.path().join("credentials");
+        std::fs::write(
+            &credentials,
+            format!("{}\n", base.replace("http://", "http://user:password@")),
+        )?;
+        config.set_str(
+            "credential.helper",
+            &format!("store --file {}", posix_shell_quote(path(&credentials))),
+        )?;
+        let term = Term::buffered_stderr();
+        let strict = Transport::Grasp;
+        let main = ["refs/heads/main".into()];
+        list(&source, &format!("{base}/challenge.git"), strict).unwrap_err();
+        list(&source, &format!("{base}/unused/%2e%2e/paired.git"), strict).unwrap_err();
+        fetch(&source, &clone_url, &main, &term, strict).unwrap_err();
+        let refspecs = ["HEAD:refs/heads/test".into()];
+        push(&source, &clone_url, &refspecs, &term, &[], None, strict).unwrap_err();
+        fetch(
+            &repos.destination,
+            &format!("{base}/dumb.git"),
+            &main,
+            &term,
+            strict,
+        )
+        .unwrap_err();
+        server.abort();
+
+        let requests = requests.lock().unwrap();
+        let (smart, dumb) = requests.split_at(4);
+        assert!(
+            dumb.iter()
+                .any(|request| request[0].contains("/dumb.git/info/refs"))
+        );
+        assert!(
+            dumb.iter()
+                .all(|request| request[0].contains("/dumb.git/info/refs")
+                    || request[0].contains("/dumb.git/HEAD"))
+        );
+        assert!(requests[0][0].contains("/challenge.git/info/refs"));
+        assert!(
+            smart[1..]
+                .iter()
+                .all(|request| request[0].contains("/paired.git/info/refs"))
+        );
+        for request in requests.iter() {
+            assert!(
+                !request
+                    .iter()
+                    .any(|line| line.to_lowercase().starts_with("authorization:"))
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn onion_http_uses_proxy_side_dns() {
         let url = "https://example.onion:443/repo.git";
@@ -804,7 +1055,7 @@ mod tests {
         let workdir = repos.destination.git_repo.workdir().context("workdir")?;
         run(workdir, ["config", "protocol.ext.allow", "never"])?;
 
-        let error = list(&repos.destination, &repos.helper_url(), false).unwrap_err();
+        let error = list(&repos.destination, &repos.helper_url(), Transport::Git).unwrap_err();
 
         assert!(error.to_string().contains("protocol.ext.allow"));
         Ok(())
@@ -817,7 +1068,7 @@ mod tests {
         let error = list(
             &repos.destination,
             "ngit-missing-helper://example/project",
-            false,
+            Transport::Git,
         )
         .unwrap_err();
 
