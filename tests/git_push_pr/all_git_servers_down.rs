@@ -29,7 +29,8 @@
 //!    tracking refs exist.
 //! 3. Publisher advances `main` and creates a `pr/feature` branch with one
 //!    commit.
-//! 4. The only git server is taken offline (drop kills the listener).
+//! 4. The only Git server goes offline. The fixture keeps its port bound and
+//!    closes new connections without serving Git.
 //! 5. Publisher runs `git push origin main pr/feature` — a mixed batch,
 //!    required to reach the state transaction's total-failure arms (a pure
 //!    `pr/` push with no state refspec never runs the transaction).
@@ -257,18 +258,29 @@ async fn capture_snapshot() -> Result<Snapshot> {
     let git_server = harness
         .take_vanilla_git_server("git")
         .context("vanilla git server was never registered or already taken")?;
-    let dead_addr = git_server.url().trim_start_matches("http://").to_string();
-    tokio::time::timeout(std::time::Duration::from_secs(5), git_server.stop())
-        .await
-        .context("timed out waiting for the git server to stop")?;
+    let outage = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        git_server.into_unavailable(),
+    )
+    .await
+    .context("timed out taking the Git server offline")??;
+    assert_eq!(
+        git_server_url,
+        format!("http://{}{GIT_REPO_PATH}", outage.addr())
+    );
 
-    // Sanity: the server must actually be unreachable, otherwise the push
-    // could succeed and the test would assert nothing about the failure path.
-    let probe = tokio::net::TcpStream::connect(&dead_addr).await;
+    let listing = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        publisher
+            .git(["ls-remote", &git_server_url])
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .context("timed out checking the unavailable Git endpoint")??;
     assert!(
-        probe.is_err(),
-        "git server should be unreachable after stop, but TCP connect to \
-         {dead_addr} succeeded — cannot test all-servers-down path",
+        !listing.status.success(),
+        "offline server still lists Git refs"
     );
 
     // --- 5. Mixed push: state refspec + proposal refspec ---------------------
@@ -281,6 +293,7 @@ async fn capture_snapshot() -> Result<Snapshot> {
         .await
         .context("push with all git servers down")?;
     let push_succeeded = push_out.status.success();
+    drop(outage);
 
     // --- 6. Capture relay events and local refs ------------------------------
     let patch_count = harness
