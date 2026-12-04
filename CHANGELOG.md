@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- Update the locked URL parser to 2.5.9 for the upstream stack overflow
+  in origin calculation (RUSTSEC-2026-0592).
+
 ### Added
 
 - Add experimental `grasp://` Git remotes. Git uses only the repository’s
