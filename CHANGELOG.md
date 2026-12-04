@@ -58,6 +58,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Update ZIP parsing for APK metadata and self-update archives to pick up
+  corrected file-header lengths and handling of multi-disk directories.
+
 - Update the HTTP/2 transport to honor sensitive-header marking when a
   header value already appears in the compression table.
 
