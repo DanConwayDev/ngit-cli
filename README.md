@@ -8,10 +8,11 @@ nostr plugin for git
 - publish a repository to nostr with `ngit init`
 
 To try the experimental `grasp://` scheme, run `git clone grasp://ngit.dev/ngit.git`.
-It currently supports the same URLs, Git servers and patch proposals as
-`nostr://`. As the Grasp specification evolves, `grasp://` is intended to
-support a narrower feature set, which may require Grasp hosting and exclude
-patch proposals.
+It accepts the same repository addresses as `nostr://`. Git uses only advertised
+Grasp HTTP(S) clone URLs paired with a repository relay. Public repositories
+use anonymous HTTP(S), and private repositories can use Nostr authentication.
+Use `nostr://` for ordinary Git mirrors or Git credentials. Patch proposals
+are still supported while the Grasp specification evolves.
 
 browse [gitworkshop.dev/repos](https://gitworkshop.dev/repos) to find nostr repositories.
 

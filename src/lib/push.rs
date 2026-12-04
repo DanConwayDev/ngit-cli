@@ -60,6 +60,15 @@ pub fn push_to_remote(
     is_grasp_server: bool,
     git_server_push_options: &[&str],
 ) -> Result<HashMap<String, Option<String>>> {
+    if decoded_nostr_url.is_grasp_only() {
+        return push_to_grasp_remote_url(
+            git_repo,
+            git_server_url,
+            remote_refspecs,
+            term,
+            git_server_push_options,
+        );
+    }
     remote_helper::validate_clone_url(git_server_url)?;
 
     if remote_helper::handles_url(git_server_url) {
@@ -74,6 +83,7 @@ pub fn push_to_remote(
             term,
             git_server_push_options,
             decoded_nostr_url.ssh_key_file_path().as_deref(),
+            remote_helper::Transport::Git,
         );
     }
 
@@ -123,6 +133,7 @@ pub fn push_to_remote(
                 term,
                 git_server_push_options,
                 decoded_nostr_url.ssh_key_file_path().as_deref(),
+            remote_helper::Transport::Git,
             )
         });
 
@@ -202,6 +213,24 @@ pub fn push_to_remote(
     }
 }
 
+pub fn push_to_grasp_remote_url(
+    git_repo: &Repo,
+    git_server_url: &str,
+    remote_refspecs: &[String],
+    term: &Term,
+    git_server_push_options: &[&str],
+) -> Result<HashMap<String, Option<String>>> {
+    remote_helper::push(
+        git_repo,
+        git_server_url,
+        remote_refspecs,
+        term,
+        git_server_push_options,
+        None,
+        remote_helper::Transport::Grasp,
+    )
+}
+
 // returns HashMaps of refspecs responded to and any failure message
 pub fn push_to_remote_url(
     git_repo: &Repo,
@@ -219,6 +248,7 @@ pub fn push_to_remote_url(
             term,
             git_server_push_options,
             None,
+            remote_helper::Transport::Git,
         );
     }
     let git_config = git_repo.git_repo.config()?;
@@ -757,58 +787,64 @@ async fn select_servers_push_refs_and_generate_pr_or_pr_update_event_with_delive
     let mut ordering_reference = None;
     let repo_grasps = repo_ref.grasp_servers();
 
-    // Determine whether the user-supplied server is a direct clone URL
-    // (ends with .git or an SSH URL) or a GRASP server base URL.
-    let user_server_is_direct_url = git_server
-        .map(|s| {
-            s.ends_with(".git") || s.starts_with("git@") || remote_helper::is_direct_pr_clone_url(s)
-        })
-        .unwrap_or(false);
+    if repo_ref.is_grasp_only() {
+        to_try = paired_proposal_servers(repo_ref, git_server)?;
+    } else {
+        // Determine whether the user-supplied server is a direct clone URL
+        // (ends with .git or an SSH URL) or a GRASP server base URL.
+        let user_server_is_direct_url = git_server
+            .map(|s| {
+                s.ends_with(".git")
+                    || s.starts_with("git@")
+                    || remote_helper::is_direct_pr_clone_url(s)
+            })
+            .unwrap_or(false);
 
-    // If the user specified a server, put it first in to_try so it is tried
-    // before the repo's own servers and its URL appears in the PR clone hint.
-    if let Some(server) = git_server {
-        if user_server_is_direct_url {
-            to_try.push(ProposalServer::new(server.to_string())?);
-        } else {
-            // GRASP base URL — format as the GRASP-06 /prs/ contributor endpoint.
-            let prs_url = format_grasp_server_url_as_grasp06_prs_url(
-                server,
-                &user_ref.public_key,
-                &repo_ref.identifier,
-            )?;
-            to_try.push(ProposalServer::with_relay_origin(prs_url, server)?);
+        // If the user specified a server, put it first in to_try so it is tried
+        // before the repo's own servers and its URL appears in the PR clone hint.
+        if let Some(server) = git_server {
+            if user_server_is_direct_url {
+                to_try.push(ProposalServer::new(server.to_string())?);
+            } else {
+                // GRASP base URL — format as the GRASP-06 /prs/ contributor endpoint.
+                let prs_url = format_grasp_server_url_as_grasp06_prs_url(
+                    server,
+                    &user_ref.public_key,
+                    &repo_ref.identifier,
+                )?;
+                to_try.push(ProposalServer::with_relay_origin(prs_url, server)?);
+            }
         }
-    }
 
-    if !repo_grasps.is_empty() {
-        if !is_quiet() {
+        if !repo_grasps.is_empty() {
+            if !is_quiet() {
+                eprintln!(
+                    "pushing proposal refs to {}",
+                    if repo_ref.is_authorized_maintainer(&user_ref.public_key) {
+                        "repository git servers"
+                    } else {
+                        "repository grasp servers"
+                    }
+                );
+            }
+        } else if git_server.is_none() {
             eprintln!(
-                "pushing proposal refs to {}",
-                if repo_ref.is_authorized_maintainer(&user_ref.public_key) {
-                    "repository git servers"
-                } else {
-                    "repository grasp servers"
-                }
+                "The repository doesn't list a grasp server so your proposal cannot be submitted as a nostr Pull Request."
             );
         }
-    } else if git_server.is_none() {
-        eprintln!(
-            "The repository doesn't list a grasp server so your proposal cannot be submitted as a nostr Pull Request."
-        );
-    }
 
-    for url in &repo_ref.git_server {
-        match normalize_grasp_server_url(url) {
-            Ok(normalized) if repo_grasps.contains(&normalized) => {
-                add_repo_server_candidate(&mut to_try, &mut selection_failures, url);
+        for url in &repo_ref.git_server {
+            match normalize_grasp_server_url(url) {
+                Ok(normalized) if repo_grasps.contains(&normalized) => {
+                    add_repo_server_candidate(&mut to_try, &mut selection_failures, url);
+                }
+                Err(_) if is_grasp_server_clone_url(url) => {
+                    // A malformed GRASP-shaped URL cannot appear in grasp_servers;
+                    // still record its formatting failure before later candidates.
+                    add_repo_server_candidate(&mut to_try, &mut selection_failures, url);
+                }
+                _ => {}
             }
-            Err(_) if is_grasp_server_clone_url(url) => {
-                // A malformed GRASP-shaped URL cannot appear in grasp_servers;
-                // still record its formatting failure before later candidates.
-                add_repo_server_candidate(&mut to_try, &mut selection_failures, url);
-            }
-            _ => {}
         }
     }
 
@@ -837,6 +873,14 @@ async fn select_servers_push_refs_and_generate_pr_or_pr_update_event_with_delive
         )
         .await?;
     record_attempt_failures(&mut selection_failures, &primary_responses);
+    if repo_ref.is_grasp_only() {
+        return primary_events.ok_or_else(|| {
+            selector_failure(
+                "failed to push PR to the repository's paired Grasp servers".to_owned(),
+                &selection_failures,
+            )
+        });
+    }
     tried.extend(to_try.iter().map(|server| server.clone_url.clone()));
 
     let events = if let Some(events) = primary_events {
@@ -1070,6 +1114,14 @@ pub async fn push_refs_and_generate_pr_or_pr_update_event(
     term: &Term,
     git_server_push_options: &[&str],
 ) -> Result<(Option<Vec<Event>>, Vec<(String, Result<()>)>)> {
+    if repo_ref.is_grasp_only() {
+        anyhow::ensure!(
+            servers
+                .iter()
+                .all(|url| repo_ref.advertised_grasp_relay(url).is_some()),
+            "grasp:// requires advertised Grasp clone URLs paired with repository relays"
+        );
+    }
     let servers = servers
         .iter()
         .map(|url| ProposalServer::legacy(url.clone()))
@@ -1232,6 +1284,47 @@ async fn push_refs_and_generate_pr_or_pr_update_event_with_client(
     }
 }
 
+/// An override may prioritize an advertised clone or its paired base. Always
+/// use the announcement's clone URL, including its repository path.
+fn paired_proposal_servers(
+    repo_ref: &RepoRef,
+    preferred: Option<&str>,
+) -> Result<Vec<ProposalServer>> {
+    let mut servers: Vec<_> = repo_ref
+        .git_server
+        .iter()
+        .filter_map(|clone_url| {
+            Some(ProposalServer {
+                clone_url: clone_url.clone(),
+                paired_relay: Some(repo_ref.advertised_grasp_relay(clone_url)?),
+            })
+        })
+        .collect();
+    if let Some(preferred) = preferred {
+        let relay_url = match preferred.split_once("://") {
+            Some(("http" | "ws", base)) => format!("ws://{base}"),
+            Some(("https" | "wss", base)) => format!("wss://{base}"),
+            Some(_) => preferred.to_owned(),
+            None => format!("wss://{preferred}"),
+        };
+        let relay = RelayUrl::parse(&relay_url).ok();
+        let preferred_base = relay
+            .as_ref()
+            .map(|relay| relay.as_str().trim_end_matches('/'));
+        let position = servers.iter().position(|server| {
+            server.clone_url.trim_end_matches('/') == preferred.trim_end_matches('/')
+                || server.paired_relay.as_ref().is_some_and(|paired| {
+                    Some(paired.as_str().trim_end_matches('/')) == preferred_base
+                })
+        });
+        let position = position.context(
+            "grasp:// requires git-server to select an advertised Grasp clone URL or its paired relay base",
+        )?;
+        servers[..=position].rotate_right(1);
+    }
+    Ok(servers)
+}
+
 async fn push_proposal_ref(
     git_repo: &Repo,
     repo_ref: &RepoRef,
@@ -1240,7 +1333,15 @@ async fn push_proposal_ref(
     term: &Term,
     git_server_push_options: &[&str],
 ) -> Result<()> {
-    let result = if is_grasp_server_clone_url(clone_url) {
+    let result = if repo_ref.is_grasp_only() {
+        push_to_grasp_remote_url(
+            git_repo,
+            clone_url,
+            &[refspec.to_string()],
+            term,
+            git_server_push_options,
+        )
+    } else if is_grasp_server_clone_url(clone_url) {
         push_to_remote_url(
             git_repo,
             clone_url,
@@ -1818,6 +1919,44 @@ mod tests {
         ));
         assert!(!staging_relay_is_permitted(true, &[], &undeclared));
         assert!(staging_relay_is_permitted(false, &[], &undeclared));
+    }
+
+    #[test]
+    fn strict_proposal_override_selects_an_advertised_clone_or_its_paired_base() {
+        const NPUB: &str = "npub15qydau2hjma6ngxkl2cyar74wzyjshvl65za5k5rl69264ar2exs5cyejr";
+        let event = crate::git::test_helpers::generate_repo_ref_event();
+        let mut repo = super::RepoRef::try_from((event, None)).unwrap();
+        repo.identifier = "repo".to_owned();
+        let first = format!("https://one.example/{NPUB}/repo.git");
+        let second = format!("http://two.example/path/{NPUB}/repo.git");
+        let unpaired = format!("https://three.example/{NPUB}/repo.git");
+        repo.git_server = vec![first.clone(), second.clone(), unpaired.clone()];
+        repo.relays = ["wss://one.example", "ws://two.example/path/"]
+            .map(|url| super::RelayUrl::parse(url).unwrap())
+            .to_vec();
+        for preferred in [
+            second.as_str(),
+            "http://two.example/path/",
+            "ws://two.example/path",
+        ] {
+            let candidates = super::paired_proposal_servers(&repo, Some(preferred))
+                .unwrap_or_else(|error| panic!("{preferred}: {error}"));
+            assert_eq!(
+                candidates
+                    .into_iter()
+                    .map(|s| s.clone_url)
+                    .collect::<Vec<_>>(),
+                [second.clone(), first.clone()]
+            );
+        }
+        for preferred in [
+            unpaired.as_str(),
+            "https://two.example/path",
+            "https://one.example/another.git",
+            "ssh://one.example",
+        ] {
+            assert!(super::paired_proposal_servers(&repo, Some(preferred)).is_err());
+        }
     }
 
     #[test]

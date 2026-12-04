@@ -155,25 +155,31 @@ async fn git_clone_and_push_nostr_url_through_external_remote_helper() -> Result
         contents
     );
 
-    // The experimental scheme must also clone from this ordinary Git backend.
-    // Use a bare destination to exercise Git without a worktree.
+    // Only the general Nostr transport can clone from this ext:: backend.
     let bare_dir = tempfile::tempdir().context("allocate bare clone directory")?;
     let bare_path = bare_dir.path().join("clone.git");
     let bare_path_str = bare_path.to_str().context("bare clone path is not UTF-8")?;
     let grasp_url = format!("grasp://{npub}/{relay_hint}/{identifier}");
+    let refused = harness
+        .clone_url_with_git_config(&grasp_url, &[("protocol.ext.allow", "always")])
+        .await;
+    assert!(
+        refused.is_err(),
+        "grasp:// cloned from an ordinary Git backend"
+    );
     let bare_clone = publisher
         .git([
             "-c",
             "protocol.ext.allow=always",
             "clone",
             "--bare",
-            grasp_url.as_str(),
+            nostr_url.as_str(),
             bare_path_str,
         ])
         .output()
         .await
-        .context("spawn git clone --bare over grasp")?;
-    require_success("git clone --bare over grasp", &bare_clone)?;
+        .context("spawn git clone --bare over nostr")?;
+    require_success("git clone --bare over nostr", &bare_clone)?;
     let bare_main = publisher
         .git(["--git-dir", bare_path_str, "rev-parse", "refs/heads/main"])
         .output()

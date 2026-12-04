@@ -113,6 +113,10 @@ fn repository_url_path(url: &str) -> Option<&str> {
 }
 
 impl NostrUrlDecoded {
+    pub fn is_grasp_only(&self) -> bool {
+        self.original_string.starts_with("grasp://")
+    }
+
     pub async fn parse_and_resolve(url: &str, git_repo: &Option<&Repo>) -> Result<Self> {
         Self::parse_and_resolve_with_nip_ad_origin(url, git_repo, None).await
     }

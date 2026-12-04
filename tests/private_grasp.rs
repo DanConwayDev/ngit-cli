@@ -327,8 +327,9 @@ async fn private_member_workflow(proactive_auth: bool) -> Result<()> {
         "non-member clone failed without an authentication error or relay disconnect: {outsider_error}",
     );
 
+    let grasp_url = clone_url.replacen("nostr://", "grasp://", 1);
     let member_clone = harness
-        .clone_url_with_git_config(&clone_url, &[("nostr.signer", "member")])
+        .clone_url_with_git_config(&grasp_url, &[("nostr.signer", "member")])
         .await
         .context("member failed to clone the private repository")?;
     assert_eq!(
@@ -474,6 +475,14 @@ async fn private_member_workflow(proactive_auth: bool) -> Result<()> {
         updated_oid,
         "authenticated member update did not reach the private Git service",
     );
+
+    recovered
+        .git_ok(
+            ["-c", "nostr.signer=member", "fetch", &grasp_url, "main"],
+            "authenticated grasp:// fetch of member update",
+        )
+        .await?;
+    assert_eq!(recovered.rev_parse("FETCH_HEAD").await?, updated_oid);
 
     for role in ["default", "inbox", "outbox", "blaster", "signer_fallback"] {
         assert!(

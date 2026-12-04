@@ -152,7 +152,7 @@ pub async fn list_from_remotes(
         .iter()
         .map(|url| {
             let url = url.clone();
-            let is_grasp_server = is_grasp_server_clone_url(&url);
+            let is_grasp_server = decoded_nostr_url.is_grasp_only() || is_grasp_server_clone_url(&url);
             let success_count_clone = success_count.clone();
             let current_timeout_clone = current_timeout.clone();
             let progress_reporter_clone = progress_reporter.clone();
@@ -205,6 +205,12 @@ pub async fn list_from_remotes(
                     }
                 }
 
+                if decoded_nostr_url.is_grasp_only() {
+                    if let Err(error) = remote_helper::parse_grasp_http(&url) {
+                        update_progress_bar_with_error(server_column_width, &server_name, pb, &error);
+                        return Err((url, error));
+                    }
+                }
                 if let Some(signer) = private_signer.as_ref() {
                     if let Err(error) = refresh_private_git_auth_for_url(&url, signer).await {
                         update_progress_bar_with_error(
@@ -437,11 +443,14 @@ fn list_from_remote_sync(
 ) -> Result<HashMap<String, String>> {
     remote_helper::validate_clone_url(git_server_url)?;
 
+    if decoded_nostr_url.is_grasp_only() {
+        return remote_helper::list(git_repo, git_server_url, remote_helper::Transport::Grasp);
+    }
     if remote_helper::handles_url(git_server_url) {
         if let Some(pb) = pb {
             pb.set_message("via Git remote helper");
         }
-        return remote_helper::list(git_repo, git_server_url, false);
+        return remote_helper::list(git_repo, git_server_url, remote_helper::Transport::Git);
     }
 
     let server_url = git_server_url.parse::<CloneUrl>()?;
@@ -521,7 +530,11 @@ fn list_from_remote_url(
     dont_authenticate: bool,
 ) -> Result<HashMap<String, String>> {
     if remote_helper::is_onion_http(git_server_remote_url) {
-        return remote_helper::list(git_repo, git_server_remote_url, dont_authenticate);
+        return remote_helper::list(
+            git_repo,
+            git_server_remote_url,
+            remote_helper::Transport::onion(dont_authenticate),
+        );
     }
     let git_config = git_repo.git_repo.config()?;
 

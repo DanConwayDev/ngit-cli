@@ -2781,6 +2781,31 @@ impl RepoRef {
         }
     }
 
+    pub fn is_grasp_only(&self) -> bool {
+        self.nostr_git_url
+            .as_ref()
+            .is_some_and(NostrUrlDecoded::is_grasp_only)
+    }
+
+    pub fn advertised_grasp_relay(&self, clone_url: &str) -> Option<RelayUrl> {
+        if !self.git_server.iter().any(|url| url == clone_url) {
+            return None;
+        }
+        paired_grasp_relay(clone_url, &self.identifier, &self.relays)
+    }
+
+    /// Limit the remote helper's working copy to the Git endpoints paired
+    /// with a relay in the repository announcement.
+    pub fn retain_paired_grasp_servers(&mut self) -> Result<()> {
+        self.git_server
+            .retain(|url| paired_grasp_relay(url, &self.identifier, &self.relays).is_some());
+        anyhow::ensure!(
+            !self.git_server.is_empty(),
+            "grasp:// requires an advertised Grasp HTTP(S) clone URL paired with a repository relay"
+        );
+        Ok(())
+    }
+
     pub fn grasp_servers(&self) -> Vec<String> {
         detect_existing_grasp_servers(Some(self), &[], &[], &self.identifier)
     }
@@ -3660,6 +3685,23 @@ pub fn save_repo_config_to_yaml(
     .context("failed to write maintainers to maintainers.yaml file")
 }
 
+fn paired_grasp_relay(clone_url: &str, identifier: &str, relays: &[RelayUrl]) -> Option<RelayUrl> {
+    let mut url = crate::git::remote_helper::parse_grasp_http(clone_url).ok()?;
+    let scheme = if url.scheme() == "https" { "wss" } else { "ws" };
+    let path = url.path().strip_suffix('/').unwrap_or(url.path());
+    let (parent, name) = path.rsplit_once('/')?;
+    let (_, npub) = parent.rsplit_once('/')?;
+    if name != format!("{}.git", pct_encode(identifier)) || PublicKey::from_bech32(npub).is_err() {
+        return None;
+    }
+    url.path_segments_mut().ok()?.pop_if_empty().pop().pop();
+    url.set_scheme(scheme).ok()?;
+    relays
+        .iter()
+        .find(|relay| relay.as_str().trim_end_matches('/') == url.as_str().trim_end_matches('/'))
+        .cloned()
+}
+
 pub fn detect_existing_grasp_servers(
     repo_ref: Option<&RepoRef>,
     args_relays: &[String],
@@ -3982,6 +4024,40 @@ mod tests {
     use once_cell::sync::Lazy;
 
     use super::*;
+
+    #[test]
+    fn grasp_clone_and_relay_must_share_the_repository_path() -> Result<()> {
+        let npub = TEST_KEY_1_KEYS.public_key().to_bech32()?;
+        let id = "my repo";
+        let path = format!("/mount/{npub}/my%20repo.git");
+        for (git_scheme, relay_scheme) in [("http", "ws"), ("https", "wss")] {
+            let url = format!("{git_scheme}://example.org:8080{path}/");
+            let relay = RelayUrl::parse(&format!("{relay_scheme}://example.org:8080/mount/"))?;
+            assert_eq!(
+                paired_grasp_relay(&url, id, std::slice::from_ref(&relay)),
+                Some(relay)
+            );
+            assert!(
+                paired_grasp_relay(&url, id, &[RelayUrl::parse("ws://example.org:8080")?])
+                    .is_none()
+            );
+        }
+        for url in [
+            format!("https://example.org{path}.bak"),
+            format!("https://example.org{path}/other.git"),
+            format!("https://example.org{path}?mirror=1"),
+            format!("https://user@example.org{path}"),
+            format!("ssh://example.org{path}"),
+            "https://example.org/mount/npub1invalid/my%20repo.git".to_owned(),
+        ] {
+            assert!(
+                paired_grasp_relay(&url, id, &[RelayUrl::parse("wss://example.org/mount")?])
+                    .is_none(),
+                "{url}"
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn yaml_compat_reads_legacy_config_and_round_trips_saved_values() -> Result<()> {

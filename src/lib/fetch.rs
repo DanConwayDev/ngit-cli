@@ -57,18 +57,12 @@ pub async fn ensure_commit_local(
     let nostr_url = repo_ref.to_nostr_git_url(&None);
     let grasp_servers = repo_ref.grasp_servers();
 
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut ordered_servers: Vec<&String> = Vec::new();
-    for s in extras_to_try_first {
-        if seen.insert(s.clone()) {
-            ordered_servers.push(s);
-        }
-    }
-    for s in &repo_ref.git_server {
-        if seen.insert(s.clone()) {
-            ordered_servers.push(s);
-        }
-    }
+    let mut seen = HashSet::new();
+    let ordered_servers = extras_to_try_first
+        .iter()
+        .chain(&repo_ref.git_server)
+        .filter(|url| !nostr_url.is_grasp_only() || repo_ref.advertised_grasp_relay(url).is_some())
+        .filter(|url| seen.insert(url.as_str()));
 
     let mut failures = Vec::new();
     for git_server_url in ordered_servers {
@@ -143,12 +137,27 @@ pub fn fetch_from_git_server(
         return Ok(());
     }
 
+    if decoded_nostr_url.is_grasp_only() {
+        return remote_helper::fetch(
+            git_repo,
+            git_server_url,
+            oids,
+            term,
+            remote_helper::Transport::Grasp,
+        );
+    }
     if remote_helper::handles_url(git_server_url) {
         write_progress_line(
             term,
             &format!("fetching {git_server_url} via Git remote helper..."),
         )?;
-        return remote_helper::fetch(git_repo, git_server_url, oids, term, false);
+        return remote_helper::fetch(
+            git_repo,
+            git_server_url,
+            oids,
+            term,
+            remote_helper::Transport::Git,
+        );
     }
 
     let server_url = git_server_url.parse::<CloneUrl>()?;
@@ -255,16 +264,31 @@ pub fn fetch_refs_from_git_server(
         return Ok(());
     }
 
+    let ref_names: Vec<String> = missing.iter().map(|(name, _)| name.clone()).collect();
+    if decoded_nostr_url.is_grasp_only() {
+        return remote_helper::fetch(
+            git_repo,
+            git_server_url,
+            &ref_names,
+            term,
+            remote_helper::Transport::Grasp,
+        );
+    }
     if remote_helper::handles_url(git_server_url) {
         write_progress_line(
             term,
             &format!("fetching {git_server_url} via Git remote helper..."),
         )?;
         let oids: Vec<String> = missing.iter().map(|(_, oid)| oid.clone()).collect();
-        return remote_helper::fetch(git_repo, git_server_url, &oids, term, false);
+        return remote_helper::fetch(
+            git_repo,
+            git_server_url,
+            &oids,
+            term,
+            remote_helper::Transport::Git,
+        );
     }
 
-    let ref_names: Vec<String> = missing.iter().map(|(name, _)| name.clone()).collect();
     let server_url = git_server_url.parse::<CloneUrl>()?;
     let protocols_to_attempt =
         get_read_protocols_to_try(git_repo, &server_url, decoded_nostr_url, is_grasp_server);
@@ -324,7 +348,13 @@ fn fetch_from_git_server_url(
     term: &console::Term,
 ) -> Result<()> {
     if remote_helper::is_onion_http(git_server_url) {
-        return remote_helper::fetch(git_repo, git_server_url, refspecs, term, dont_authenticate);
+        return remote_helper::fetch(
+            git_repo,
+            git_server_url,
+            refspecs,
+            term,
+            remote_helper::Transport::onion(dont_authenticate),
+        );
     }
     let git_repo = &git_repo.git_repo;
     if git_server_url.parse::<CloneUrl>()?.protocol() == ServerProtocol::Ssh && !check_ssh_keys() {

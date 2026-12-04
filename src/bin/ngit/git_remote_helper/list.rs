@@ -61,6 +61,11 @@ pub async fn run_list(
     )
     .await;
 
+    anyhow::ensure!(
+        !nostr_git_url.is_grasp_only() || !remote_states.is_empty(),
+        "could not list refs from any advertised Grasp endpoint"
+    );
+
     // Collect all OIDs confirmed present on at least one git server.
     let git_server_oids: std::collections::HashSet<String> = remote_states
         .values()
