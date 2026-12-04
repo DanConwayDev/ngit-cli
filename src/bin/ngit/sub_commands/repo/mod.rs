@@ -10,7 +10,10 @@ use anyhow::{Context, Result};
 use console::Style;
 use ngit::{
     client::{Params, fetching_quietly, warn_if_invited_as_maintainer},
-    login::{existing::load_existing_login, user::get_user_ref_from_cache},
+    login::{
+        existing::{load_existing_login, offline_public_key},
+        user::get_user_ref_from_cache,
+    },
     repo_lookup::RepositoryLookup,
     repo_ref::{
         InvalidSelfDefer, RepoRef, RoleSource, extract_npub, format_grasp_server_url_as_relay_url,
@@ -423,26 +426,32 @@ async fn show_info(offline: bool, json: bool, signer: SignerParams<'_>) -> Resul
     let git_repo_path = git_repo.get_path()?;
     let mut client = Client::new(Params::with_git_config_relay_defaults(&Some(&git_repo)));
 
-    // Attempt a silent login — don't prompt if not logged in.
-    let active_login = load_existing_login(
-        &Some(&git_repo),
-        signer.info,
-        signer.password,
-        &None,
-        Some(&client),
-        true,  // silent
-        false, // don't prompt for password
-        false, // don't fetch profile updates
-    )
-    .await;
-    let active_login = match active_login {
-        Ok(login) => Some(login),
-        Err(error) if signer.info.is_some() => return Err(error),
-        Err(_) => None,
+    let identity = if offline {
+        offline_public_key(&Some(&git_repo), signer.info, signer.password)
+            .await
+            .map(|pubkey| (None, pubkey))
+    } else {
+        load_existing_login(
+            &Some(&git_repo),
+            signer.info,
+            signer.password,
+            &None,
+            Some(&client),
+            true,  // silent
+            false, // don't prompt for password
+            false, // don't fetch profile updates
+        )
+        .await
+        .map(|login| {
+            let pubkey = login.1.public_key;
+            (Some(login), Some(pubkey))
+        })
     };
-    let my_pubkey = active_login
-        .as_ref()
-        .map(|(_, user_ref, _)| user_ref.public_key);
+    let (active_login, my_pubkey) = match identity {
+        Ok(identity) => identity,
+        Err(error) if signer.info.is_some() => return Err(error),
+        Err(_) => (None, None),
+    };
 
     let Some(resolved_repo) = try_resolve_repo_coordinate(&git_repo).await? else {
         if json {

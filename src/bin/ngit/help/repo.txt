@@ -18,6 +18,9 @@ Is this a nostr repository?:
     git remote -v | grep -q 'nostr://'   # primary check, no cache needed
     ngit repo --json --offline            # full metadata when needed
 
+  Offline inspection uses the selected public identity for maintainer status
+  without contacting a signer.
+
   The output reports `nostr_url`,
   effective `git_servers` and `relays`, `grasp_servers`, `hashtags` and the
   roster (`members`, `lead_source`, `lead_path`, `pending_actions`,

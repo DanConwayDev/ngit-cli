@@ -611,26 +611,81 @@ pub enum SocketSelection {
     OtherBackend,
 }
 
-pub fn socket_selection(git_repo: &Option<&Repo>) -> Result<SocketSelection> {
+enum ConfiguredLogin {
+    Selector(String),
+    Legacy(SignerInfoSource),
+}
+
+fn configured_login(git_repo: &Option<&Repo>) -> Result<Option<ConfiguredLogin>> {
     for scope in selection_scopes(git_repo) {
         if let Some(selector) = config_value(git_repo, scope, "nostr.signer")? {
+            return Ok(Some(ConfiguredLogin::Selector(selector)));
+        }
+        for key in ["nostr.nsec", "nostr.bunker-uri", "nostr.bunker-app-key"] {
+            if config_value(git_repo, scope, key)?.is_some() {
+                return Ok(Some(ConfiguredLogin::Legacy(match scope {
+                    ConfigScope::Local => SignerInfoSource::GitLocal,
+                    ConfigScope::Global => SignerInfoSource::GitGlobal,
+                    ConfigScope::System => SignerInfoSource::GitSystem,
+                })));
+            }
+        }
+    }
+    Ok(None)
+}
+
+pub fn socket_selection(git_repo: &Option<&Repo>) -> Result<SocketSelection> {
+    match configured_login(git_repo)? {
+        Some(ConfiguredLogin::Selector(selector)) => {
             let target = resolve_selector_npub(git_repo, &selector)?;
             let public_key = PublicKey::parse(&target.npub)?;
-            return Ok(if selector.starts_with("npub1") {
+            Ok(if selector.starts_with("npub1") {
                 SocketSelection::Prefer(public_key)
             } else if target.credential.as_deref() == Some(credential_store::SOCKET_BINDING) {
                 SocketSelection::Required(public_key)
             } else {
                 SocketSelection::OtherBackend
-            });
+            })
         }
-        for key in ["nostr.nsec", "nostr.bunker-uri", "nostr.bunker-app-key"] {
-            if config_value(git_repo, scope, key)?.is_some() {
-                return Ok(SocketSelection::OtherBackend);
-            }
-        }
+        Some(ConfiguredLogin::Legacy(_)) => Ok(SocketSelection::OtherBackend),
+        None => Ok(SocketSelection::Unselected),
     }
-    Ok(SocketSelection::Unselected)
+}
+
+/// Identify the selected account for cached repository information. A public
+/// selection is sufficient even if its signer is locked or has no grant.
+pub async fn offline_public_key(
+    git_repo: &Option<&Repo>,
+    signer_info: &Option<SignerInfo>,
+    password: &Option<String>,
+) -> Result<Option<PublicKey>> {
+    let npub = match signer_info {
+        Some(SignerInfo::Selection { selector }) => match resolve_selector_npub(git_repo, selector)
+        {
+            Ok(target) => target.npub,
+            Err(error) if selector_may_be_profile_name(selector, &error) => {
+                resolve_selection_by_profile_name(git_repo, selector, password)
+                    .await?
+                    .npub
+            }
+            Err(error) => return Err(error),
+        },
+        Some(info) => return command_signer_public_key(info, password),
+        None => match configured_login(git_repo)? {
+            Some(ConfiguredLogin::Selector(selector)) => {
+                resolve_selector_npub(git_repo, &selector)?.npub
+            }
+            Some(ConfiguredLogin::Legacy(source)) => {
+                let (info, _, _) =
+                    get_signer_info(git_repo, &None, password, &Some(source)).await?;
+                return command_signer_public_key(&info, password);
+            }
+            None => return Ok(None),
+        },
+    };
+    PublicKey::parse(&npub)
+        .context("selected signer has an invalid npub")
+        .map(Some)
 }
 
 /// Socket accounts saved selections here may still sign as, with the socket

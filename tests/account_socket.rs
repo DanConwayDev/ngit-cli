@@ -795,6 +795,54 @@ async fn logout_while_the_signer_is_locked_deletes_nothing() -> Result<()> {
 }
 
 #[tokio::test]
+async fn cached_release_reads_use_the_selected_author_without_a_socket_grant() -> Result<()> {
+    let (_harness, repo, socket) = fixture().await?;
+    let npub = socket.state.keys.public_key().to_bech32()?;
+    for args in [
+        vec!["release", "list", "--offline"],
+        vec!["release", "app", "list", "--mine", "--offline"],
+    ] {
+        let mut command = vec!["--signer", &npub, "--json"];
+        command.extend(args);
+        let output = run_ok(&repo, &command).await?;
+        let state: Value = serde_json::from_slice(&output.stdout)?;
+        assert_eq!(
+            state["authority"]["current_signer"],
+            socket.state.keys.public_key().to_hex()
+        );
+    }
+    assert_eq!(socket.state.connections.load(Ordering::SeqCst), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn offline_repo_info_identifies_the_maintainer_without_contacting_the_socket() -> Result<()> {
+    let (_harness, repo, socket) = fixture().await?;
+    let view = run_ok(&repo, &["repo", "--offline", "--json"]).await?;
+    let state: Value = serde_json::from_slice(&view.stdout)?;
+    let npub = state["selected_maintainer"]
+        .as_str()
+        .context("missing maintainer")?;
+    repo.git_ok(
+        ["config", "nostr.signer-alias.work", npub],
+        "name the maintainer",
+    )
+    .await?;
+    repo.git_ok(["config", "nostr.signer", "work"], "select the maintainer")
+        .await?;
+    for args in [
+        vec!["--signer", npub, "repo", "--offline"],
+        vec!["--signer", "work", "repo", "--offline"],
+        vec!["repo", "--offline"],
+    ] {
+        let view = run_ok(&repo, &args).await?;
+        assert!(String::from_utf8(view.stdout)?.contains("(you)"));
+    }
+    assert_eq!(socket.state.connections.load(Ordering::SeqCst), 0);
+    Ok(())
+}
+
+#[tokio::test]
 async fn global_socket_login_honors_a_system_disable_before_the_environment() -> Result<()> {
     let (harness, repo, socket) = fixture().await?;
     let system = harness.home().join("system.gitconfig");
