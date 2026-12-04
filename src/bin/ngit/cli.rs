@@ -541,7 +541,7 @@ pub struct NsitePublishArgs {
     /// Read the site description from a file
     #[arg(long, value_name = "PATH", conflicts_with = "description")]
     pub description_file: Option<PathBuf>,
-    /// Source repository or archive URL (https:// or nostr://)
+    /// Source repository or archive URL (https://, nostr:// or grasp://)
     #[arg(long, value_name = "URL")]
     pub source: Option<String>,
     /// Map this build-output path to /404.html

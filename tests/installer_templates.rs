@@ -159,6 +159,7 @@ mod shell {
             for (name, version) in [
                 ("ngit", format!("ngit {release_version}")),
                 ("git-remote-nostr", format!("v{release_version}")),
+                ("git-remote-grasp", format!("v{release_version}")),
             ] {
                 if name == "git-remote-nostr" && !helper {
                     continue;
@@ -272,6 +273,23 @@ mod shell {
                 .contains("3.0.1")
         );
         assert!(!fixture.destination.join(".ngit-install-lock").exists());
+    }
+
+    #[test]
+    fn legacy_receipt_does_not_authorize_a_grasp_helper_collision() {
+        let fixture = Installer::new(true);
+        fixture.old_standalone("1.6.0");
+        let grasp = fixture.destination.join("git-remote-grasp");
+        fs::write(&grasp, "independent helper").unwrap();
+        assert!(!fixture.run(&["--repair"]).status.success());
+        assert_eq!(fs::read(&grasp).unwrap(), b"independent helper");
+        fs::remove_file(&grasp).unwrap();
+        assert!(fixture.run(&[]).status.success());
+        assert!(grasp.is_file());
+        let receipt = fs::read(fixture.destination.join(".ngit-install-receipt.json")).unwrap();
+        let receipt: serde_json::Value = serde_json::from_slice(&receipt).unwrap();
+        assert_eq!(receipt["grasp_helper"], true);
+        assert!(fixture.run(&[]).status.success());
     }
 
     #[test]
@@ -451,7 +469,7 @@ mod shell {
 
     #[test]
     fn matching_version_output_with_failure_preserves_the_previous_installation() {
-        for binary in ["ngit", "git-remote-nostr"] {
+        for binary in ["ngit", "git-remote-nostr", "git-remote-grasp"] {
             for installed_only in [false, true] {
                 let fixture = Installer::with_version_check_failure(
                     true,
@@ -478,6 +496,7 @@ mod shell {
                 for (name, before) in names.iter().zip(before) {
                     assert_eq!(fs::read(fixture.destination.join(name)).unwrap(), before);
                 }
+                assert!(!fixture.destination.join("git-remote-grasp").exists());
                 assert!(!fixture.destination.join(".ngit-install-lock").exists());
             }
         }
@@ -517,9 +536,13 @@ mod shell {
             "broken",
         )
         .unwrap();
+        let grasp = fixture.destination.join("git-remote-grasp");
+        fs::write(&grasp, "pre-existing helper").unwrap();
         assert!(!fixture.run(&[]).status.success());
+        assert_eq!(fs::read(&grasp).unwrap(), b"pre-existing helper");
         let output = fixture.run(&["--repair"]);
         assert!(output.status.success(), "{output:?}");
+        assert!(fs::read_to_string(grasp).unwrap().contains("v3.0.1"));
     }
 
     #[test]
@@ -528,7 +551,7 @@ mod shell {
         fixture.old_standalone("1.6.0");
         let git_exec = fixture.home.join("git exec");
         fs::create_dir_all(&git_exec).unwrap();
-        executable(&git_exec.join("git-remote-nostr"), "echo v2.6.1");
+        executable(&git_exec.join("git-remote-grasp"), "echo v2.6.1");
         executable(
             &fixture.tools.join("git"),
             "printf '%s\\n' \"$HOME/git exec\"",
@@ -538,7 +561,7 @@ mod shell {
         assert!(!output.status.success(), "{output:?}");
         assert_eq!(fs::read(fixture.destination.join("ngit")).unwrap(), before);
         assert!(
-            fs::read_to_string(git_exec.join("git-remote-nostr"))
+            fs::read_to_string(git_exec.join("git-remote-grasp"))
                 .unwrap()
                 .contains("2.6.1")
         );
@@ -550,7 +573,7 @@ mod shell {
                 .contains("3.0.1")
         );
         assert!(
-            fs::read_to_string(git_exec.join("git-remote-nostr"))
+            fs::read_to_string(git_exec.join("git-remote-grasp"))
                 .unwrap()
                 .contains("2.6.1")
         );
@@ -573,7 +596,14 @@ mod shell {
                 "printf '%s\\n' \"$HOME/obsolete\"",
             );
             if another_conflict {
-                executable(&fixture.active.join("git-remote-nostr"), "echo v1.0.0");
+                // Retiring the obsolete Grasp helper reveals another on PATH.
+                fs::write(
+                    old.join(".ngit-install-receipt.json"),
+                    r#"{"schema":1,"method":"standalone","version":"1.6.0","grasp_helper":true}"#,
+                )
+                .unwrap();
+                executable(&old.join("git-remote-grasp"), "echo v1.6.0");
+                executable(&fixture.active.join("git-remote-grasp"), "echo v1.0.0");
             }
             let output = fixture.run(&[]);
             assert_eq!(output.status.success(), !another_conflict, "{output:?}");
@@ -581,6 +611,7 @@ mod shell {
                 assert_eq!(old.join(name).exists(), another_conflict);
                 assert!(fixture.destination.join(name).exists());
             }
+            assert_eq!(old.join("git-remote-grasp").exists(), another_conflict);
             assert!(old.join("unrelated").exists());
         }
     }

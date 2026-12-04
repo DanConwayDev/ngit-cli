@@ -179,6 +179,8 @@ async fn enabling_auto_pr_branches_lists_open_patch_proposals() -> Result<()> {
     .await?;
 
     let ls = ls_remote(&test_repo, "origin").await?;
+    let grasp_url = published.clone_url.replacen("nostr://", "grasp://", 1);
+    assert_eq!(ls_remote(&test_repo, &grasp_url).await?.refs, ls.refs);
 
     for (idx, s) in series.iter().enumerate() {
         let long = expected_long_branch(s)?;

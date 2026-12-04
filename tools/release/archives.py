@@ -52,17 +52,22 @@ def inspect_binary(data, target):
         raise ValueError("Expected universal macOS binary")
 
 
+def binary_names(target):
+    suffix = ".exe" if "windows" in target else ""
+    return [f"{name}{suffix}" for name in ("ngit", "git-remote-nostr", "git-remote-grasp")]
+
+
 def verify_archive(path, target):
-    names = {"ngit.exe", "git-remote-nostr.exe"} if "windows" in target else {"ngit", "git-remote-nostr"}
+    names = set(binary_names(target))
     if "windows" in target:
         with zipfile.ZipFile(path) as archive:
-            if set(archive.namelist()) != names or len(archive.infolist()) != 2:
+            if set(archive.namelist()) != names or len(archive.infolist()) != len(names):
                 raise ValueError("Unexpected archive members")
             binaries = {name: archive.read(name) for name in names}
     else:
         with tarfile.open(path) as archive:
             members = archive.getmembers()
-            if {m.name for m in members} != names or len(members) != 2 or any(not m.isfile() or not m.mode & 0o111 for m in members):
+            if {m.name for m in members} != names or len(members) != len(names) or any(not m.isfile() or not m.mode & 0o111 for m in members):
                 raise ValueError("Unexpected archive members or executable permissions")
             binaries = {m.name: archive.extractfile(m).read() for m in members}
     for data in binaries.values():
@@ -96,12 +101,11 @@ def inspect_linkage(path, target):
 def pack(target, binaries, output):
     output.mkdir(parents=True, exist_ok=True)
     path = output / filename(target)
-    suffix = ".exe" if "windows" in target else ""
-    names = [f"{name}{suffix}" for name in ("ngit", "git-remote-nostr")]
+    names = binary_names(target)
     for name in names:
         inspect_binary((binaries / name).read_bytes(), target)
         inspect_linkage(binaries / name, target)
-    if suffix:
+    if "windows" in target:
         with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
             for name in names:
                 member = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))

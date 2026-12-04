@@ -27,7 +27,7 @@ class Archives(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "archive.tar.gz"
             with tarfile.open(path, "w:gz") as out:
-                for name in ["ngit", "git-remote-nostr"]:
+                for name in ["ngit", "git-remote-nostr", "git-remote-grasp"]:
                     item = tarfile.TarInfo(name)
                     item.type, item.linkname, item.mode = tarfile.SYMTYPE, "/etc/passwd", 0o755
                     out.addfile(item)
@@ -58,7 +58,7 @@ class Archives(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "archive.tar.gz"
             with tarfile.open(path, "w:gz") as out:
-                for name in ["ngit", "ngit", "git-remote-nostr"]:
+                for name in ["ngit", "ngit", "git-remote-nostr", "git-remote-grasp"]:
                     item = tarfile.TarInfo(name)
                     item.size, item.mode = len(elf()), 0o755
                     out.addfile(item, io.BytesIO(elf()))
@@ -106,7 +106,8 @@ class Archives(unittest.TestCase):
             binaries = root / "bin"
             binaries.mkdir()
             (binaries / "ngit").write_bytes(elf())
-            (binaries / "git-remote-nostr").write_bytes(elf()[:64])
+            for helper in ("git-remote-nostr", "git-remote-grasp"):
+                (binaries / helper).write_bytes(elf()[:64])
             target = "x86_64-unknown-linux-gnu.2.17"
             with patch.object(archives, "inspect_linkage"), patch.object(archives.subprocess, "run"), patch.object(archives.subprocess, "check_output", return_value="rustc test"), patch.dict(archives.os.environ, {"NGIT_CI_COMMIT_SHA": "a" * 40}):
                 archives.pack(target, binaries, root / "one")

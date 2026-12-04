@@ -7,6 +7,7 @@
 param(
     [ValidateSet("auto", "cargo", "standalone")][string]$Method = "auto",
     [string]$InstallDirectory = "",
+    # With an invalid receipt, replace ngit.exe, git-remote-nostr.exe and git-remote-grasp.exe in the selected directory.
     [switch]$Repair,
     [switch]$AllowDowngrade
 )
@@ -20,7 +21,8 @@ $assetManifest = @'
 '@
 
 $receiptFilename = ".ngit-install-receipt.json"
-$binaryNames = @("ngit.exe", "git-remote-nostr.exe")
+$helperNames = @("git-remote-nostr", "git-remote-grasp")
+$binaryNames = @("ngit.exe") + @($helperNames | ForEach-Object { "$_.exe" })
 
 function Write-Info([string]$Message) {
     Write-Host "[INFO] $Message"
@@ -64,6 +66,7 @@ function Write-Receipt([string]$InstallDirectory) {
         schema = 1
         method = "standalone"
         version = $version
+        grasp_helper = $true
     } | ConvertTo-Json
     $temporary = Join-Path $InstallDirectory "$receiptFilename.tmp.$PID"
     [IO.File]::WriteAllText($temporary, "$receipt`n", [Text.UTF8Encoding]::new($false))
@@ -86,9 +89,12 @@ function Get-CanonicalPath([string]$Path, [int]$Depth = 0) {
     return $item.FullName
 }
 
-function Test-Receipt([string]$Directory) {
+function Test-Receipt([string]$Directory, [switch]$RequireGrasp) {
     try {
         $receipt = Get-Content -LiteralPath (Join-Path $Directory $receiptFilename) -Raw | ConvertFrom-Json
+        $marker = $receipt.PSObject.Properties['grasp_helper']
+        if ($null -ne $marker -and $marker.Value -isnot [bool]) { return $false }
+        if ($RequireGrasp -and ($null -eq $marker -or -not $marker.Value)) { return $false }
         return $receipt.schema -eq 1 -and $receipt.method -eq "standalone" -and
             $receipt.version -match '^\d+\.\d+\.\d+([-+][0-9A-Za-z.+-]+)?$'
     } catch { return $false }
@@ -142,8 +148,10 @@ function Assert-Version([string]$Executable) {
 function Assert-Destination([string]$Directory) {
     $receiptPath = Join-Path $Directory $receiptFilename
     if (Test-Path -LiteralPath $receiptPath) {
-        if (-not (Test-Receipt $Directory) -and -not $Repair) {
-            Fail-Install "invalid installer receipt; rerun with -Repair to repair this standalone installation"
+        if (-not (Test-Receipt $Directory)) {
+            if (-not $Repair) { Fail-Install "invalid installer receipt; rerun with -Repair to repair this standalone installation" }
+        } elseif (-not (Test-Receipt $Directory -RequireGrasp) -and (Get-Item -LiteralPath (Join-Path $Directory 'git-remote-grasp.exe') -Force -ErrorAction SilentlyContinue)) {
+            Fail-Install "the existing receipt does not own git-remote-grasp.exe; choose a separate -InstallDirectory or move the other helper"
         }
     } else {
         foreach ($binary in $binaryNames) {
@@ -186,7 +194,7 @@ function Get-GitExecPath([string]$Executable) {
     return $execPath
 }
 
-function Get-GitHelper {
+function Get-GitHelper([string]$HelperName = "git-remote-nostr") {
     $script:helperIsLink = $false
     foreach ($entry in ($env:PATH -split [regex]::Escape([string][IO.Path]::PathSeparator))) {
         if (-not $entry -or -not [IO.Path]::IsPathRooted($entry)) { Fail-Install "PATH contains relative or empty entries; use absolute PATH entries before installing ngit" }
@@ -195,7 +203,7 @@ function Get-GitHelper {
     if ($git) {
         $execPath = Get-GitExecPath $git.Source
         # Git for Windows reports native forward-slash paths here.
-        foreach ($name in @("git-remote-nostr.exe", "git-remote-nostr")) {
+        foreach ($name in @("$HelperName.exe", $HelperName)) {
             $candidate = Join-Path $execPath $name
             if (Test-Path -LiteralPath $candidate -PathType Leaf) {
                 $script:helperIsLink = [bool]((Get-Item -LiteralPath $candidate -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)
@@ -205,7 +213,7 @@ function Get-GitHelper {
     } else {
         Write-Warning "Git is not installed; helper selection cannot be verified until Git is installed."
     }
-    $helper = Get-Command git-remote-nostr.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    $helper = Get-Command "$HelperName.exe" -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($helper) {
         $script:helperIsLink = [bool]((Get-Item -LiteralPath $helper.Source -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)
         return (Get-CanonicalPath $helper.Source)
@@ -218,10 +226,13 @@ function Test-StandalonePair([string]$Directory) {
     if ((Test-Path -LiteralPath (Join-Path $root '.crates.toml')) -or (Test-Path -LiteralPath (Join-Path $root '.crates2.json'))) { return $false }
     if (-not (Test-Receipt $Directory)) { return $false }
     foreach ($name in (@($binaryNames) + $receiptFilename)) {
+        if ($name -eq "git-remote-grasp.exe" -and -not (Test-Receipt $Directory -RequireGrasp)) { continue }
         $item = Get-Item -LiteralPath (Join-Path $Directory $name) -Force -ErrorAction SilentlyContinue
         if (-not $item -or $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return $false }
     }
     $receipt = Get-Content -LiteralPath (Join-Path $Directory $receiptFilename) -Raw | ConvertFrom-Json
+    $grasp = Join-Path $Directory "git-remote-grasp.exe"
+    if ((Test-Receipt $Directory -RequireGrasp) -and (Get-BinaryVersion $grasp) -ne "v$($receipt.version)") { return $false }
     return ((Get-BinaryVersion (Join-Path $Directory "ngit.exe")) -eq "ngit $($receipt.version)" -and
         (Get-BinaryVersion (Join-Path $Directory "git-remote-nostr.exe")) -eq "v$($receipt.version)")
 }
@@ -247,12 +258,17 @@ function Consolidate-Standalone([string]$Directory, [string]$Obsolete) {
         Assert-Version (Join-Path $Obsolete 'ngit.exe')
         New-Item -ItemType Directory -Path $backup | Out-Null
         foreach ($name in (@($binaryNames) + $receiptFilename)) {
+            if ($name -eq "git-remote-grasp.exe" -and -not (Test-Receipt $Obsolete -RequireGrasp)) { continue }
             Move-Item -LiteralPath (Join-Path $Obsolete $name) -Destination (Join-Path $backup $name) -Force -ErrorAction Stop
             $moved += $name
         }
-        $selected = Get-GitHelper
+        foreach ($helper in $helperNames) {
+            if ((Get-GitHelper $helper) -ine (Join-Path $Directory "$helper.exe")) {
+                Fail-Install "Another $helper still takes precedence; restoring obsolete standalone files"
+            }
+        }
         $active = Get-Command ngit -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-        if (-not $active -or (Get-CanonicalPath $active.Source) -ine (Join-Path $Directory 'ngit.exe') -or $selected -ine (Join-Path $Directory 'git-remote-nostr.exe')) {
+        if (-not $active -or (Get-CanonicalPath $active.Source) -ine (Join-Path $Directory 'ngit.exe')) {
             Fail-Install "Another conflict remains; restoring obsolete standalone files"
         }
         $committed = $true
@@ -280,16 +296,16 @@ function Consolidate-Standalone([string]$Directory, [string]$Obsolete) {
 }
 
 function Show-PathGuidance([string]$Directory) {
-    try { $gitHelper = Get-GitHelper }
+    try { $gitHelper = Get-GitHelper; $graspHelper = Get-GitHelper "git-remote-grasp" }
     catch { Write-Warning "Installation completed, but Git helper selection could not be verified: $_"; return }
     foreach ($binary in $binaryNames) {
         $active = Get-Command $binary -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
         $expected = Join-Path $Directory $binary
         if (Test-Path -LiteralPath $expected) { $expected = Get-CanonicalPath $expected }
-        $location = if ($binary -eq "git-remote-nostr.exe") { $gitHelper } elseif ($active) { Get-CanonicalPath $active.Source } else { "" }
+        $location = if ($binary -eq "git-remote-nostr.exe") { $gitHelper } elseif ($binary -eq "git-remote-grasp.exe") { $graspHelper } elseif ($active) { Get-CanonicalPath $active.Source } else { "" }
         if ($location -ine $expected) {
             if (-not $location) { $location = "not found" }
-            if ($binary -eq "git-remote-nostr.exe") { Write-Warning "A helper in Git exec-path takes precedence over PATH; update or uninstall that copy through its owning package manager." }
+            if ($binary -ne "ngit.exe") { Write-Warning "A helper in Git exec-path takes precedence over PATH; update or uninstall that copy through its owning package manager." }
             Write-Warning "$binary on PATH: $location; installed copy: $expected. Put $Directory first on PATH and restart your terminal. An earlier system PATH entry may also need to be removed."
         }
     }
@@ -311,6 +327,7 @@ function Install-Binaries([string]$Directory, [hashtable]$Sources) {
             Copy-Item -LiteralPath $Sources[$binary] -Destination (Join-Path $stage "new/$binary")
         }
         if ((Get-BinaryVersion (Join-Path $stage "new/ngit.exe")) -ne "ngit $version" -or
+            (Get-BinaryVersion (Join-Path $stage "new/git-remote-grasp.exe")) -ne "v$version" -or
             (Get-BinaryVersion (Join-Path $stage "new/git-remote-nostr.exe")) -ne "v$version") { Fail-Install "staged release failed its version checks" }
         Write-Receipt (Join-Path $stage "new")
         foreach ($binary in (@($binaryNames) + $receiptFilename)) {
@@ -325,6 +342,7 @@ function Install-Binaries([string]$Directory, [hashtable]$Sources) {
         }
         $installedNgit = Get-BinaryVersion (Join-Path $Directory "ngit.exe")
         if ($installedNgit -ne "ngit $version") { Fail-Install "installed ngit failed its version check" }
+        if ((Get-BinaryVersion (Join-Path $Directory "git-remote-grasp.exe")) -ne "v$version") { Fail-Install "installed Grasp helper failed its version check" }
         $installedRemote = Get-BinaryVersion (Join-Path $Directory "git-remote-nostr.exe")
         if ($installedRemote -ne "v$version") { Fail-Install "installed helper failed its version check" }
     } catch {
@@ -391,22 +409,29 @@ function Invoke-NgitInstall {
         Fail-Install "-Repair requires an existing standalone receipt; use the package manager that owns this installation"
     }
     $obsoleteStandalone = ""
-    $gitHelper = ""
-    try { $gitHelper = Get-GitHelper }
-    catch { Write-Warning "Cannot verify Git helper selection; continuing without automatic consolidation: $_" }
-    $expectedHelper = if ($existingDirectory) { Join-Path $existingDirectory "git-remote-nostr.exe" } else { "" }
-    if ($expectedHelper -and (Test-Path -LiteralPath $expectedHelper)) { $expectedHelper = Get-CanonicalPath $expectedHelper }
-    if ($gitHelper -and $gitHelper -ine $expectedHelper) {
-        $other = Split-Path -Parent $gitHelper
-        if ($existingDirectory -and (Test-StandalonePair $existingDirectory) -and -not $script:helperIsLink -and (Test-StandalonePair $other) -and (-not $InstallDirectory -or $InstallDirectory -eq $existingDirectory)) {
+    $conflict = $false
+    foreach ($name in $helperNames) {
+        try { $selected = Get-GitHelper $name }
+        catch { Write-Warning "Cannot verify Git helper selection; continuing without automatic consolidation: $_"; $conflict = $true; break }
+        if (-not $selected) { continue }
+        $expected = if ($existingDirectory) { Join-Path $existingDirectory "$name.exe" } else { "" }
+        if ($expected -and (Test-Path -LiteralPath $expected)) { $expected = Get-CanonicalPath $expected }
+        if ($selected -ieq $expected) { continue }
+        $other = Split-Path -Parent $selected
+        if ($existingDirectory -and (Test-StandalonePair $existingDirectory) -and -not $script:helperIsLink -and
+            (Test-StandalonePair $other) -and ($name -ne 'git-remote-grasp' -or (Test-Receipt $other -RequireGrasp)) -and
+            (-not $InstallDirectory -or $InstallDirectory -eq $existingDirectory) -and
+            (-not $obsoleteStandalone -or $obsoleteStandalone -eq $other)) {
             Assert-Version (Join-Path $other 'ngit.exe')
             $obsoleteStandalone = $other
-            Write-Info "Will consolidate standalone $other into $existingDirectory after verifying the update"
         } else {
-        Write-Warning "Git selects $gitHelper; active ngit directory: $existingDirectory. Update or uninstall the conflicting copy through its owner. Git exec-path takes precedence over PATH."
-        if ($Method -ne "standalone") { Fail-Install "Conflicting installation; no files changed. Use -Method standalone only for a deliberate migration, then resolve the conflict before using Git." }
+            Write-Warning "Git selects $selected; active ngit directory: $existingDirectory. Update or uninstall the conflicting copy through its owner. Git exec-path takes precedence over PATH."
+            if ($Method -ne "standalone") { Fail-Install "Conflicting installation; no files changed. Use -Method standalone only for a deliberate migration, then resolve the conflict before using Git." }
+            $conflict = $true
         }
     }
+    if ($conflict) { $obsoleteStandalone = "" }
+    if ($obsoleteStandalone) { Write-Info "Will consolidate standalone $obsoleteStandalone into $existingDirectory after verifying the update" }
     if ($Method -eq "auto" -and $cargoRoot -and -not (Test-Path -LiteralPath (Join-Path $existingDirectory $receiptFilename))) {
         $Method = "cargo"
     }

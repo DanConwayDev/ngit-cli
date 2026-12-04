@@ -10,12 +10,16 @@ nostr:// URLs and cloning:
     git clone nostr://<npub>/<identifier>
     git clone nostr://ngit.dev/ngit.git          # NIP-AD bare-domain path
 
+  Experiment with `git clone grasp://ngit.dev/ngit.git`. The grasp:// scheme
+  accepts the same addresses, Git servers and patch proposals as nostr:// today.
+  Its intended feature set will narrow as the Grasp specification evolves.
+
   A relay hint skips discovery. Open and draft PRs are not fetched as
   branches unless `nostr.auto-pr-branches` is true;
   `ngit pr checkout <ID|nevent>` materialises one on demand.
 
 Is this a nostr repository?:
-    git remote -v | grep -q 'nostr://'   # primary check, no cache needed
+    git remote -v | grep -Eq '(nostr|grasp)://'   # primary check, no cache needed
     ngit repo --json --offline            # full metadata when needed
 
   Offline inspection uses the selected public identity for maintainer status

@@ -99,7 +99,7 @@ try {
     # Git's exec-path wins over an otherwise complete Cargo installation.
     $execDirectory = Join-Path $temporary 'git exec'
     New-Item -ItemType Directory -Path $execDirectory | Out-Null
-    $oldHelper = Join-Path $execDirectory 'git-remote-nostr.exe'
+    $oldHelper = Join-Path $execDirectory 'git-remote-grasp.exe'
     [IO.File]::WriteAllText($oldHelper, 'v2.6.1')
     $originalExecProbe = ${function:Get-GitExecPath}
     function Get-GitExecPath { param($Executable); return $execDirectory }
@@ -110,7 +110,7 @@ try {
         return $null
     }
     function cargo { throw 'conflicting installation must not invoke Cargo' }
-    Assert-True ((Get-GitHelper) -eq (Get-CanonicalPath $oldHelper)) 'Git exec-path helper was missed'
+    Assert-True ((Get-GitHelper "git-remote-grasp") -eq (Get-CanonicalPath $oldHelper)) 'Git exec-path helper was missed'
     Assert-Fails { Invoke-NgitInstall }
     Assert-True ((Get-BinaryVersion $oldHelper) -eq 'v2.6.1') 'conflicting helper was modified'
     Assert-True (-not (Test-Path -LiteralPath (Join-Path $cargoBin $receiptFilename))) 'conflict adopted Cargo'
@@ -119,7 +119,18 @@ try {
 
     # Fresh install and missing-helper repair.
     Install-Binaries $destination $sources
-    Assert-True (Test-Receipt $destination) 'receipt was not installed'
+    Assert-True (Test-Receipt $destination -RequireGrasp) 'receipt did not record ownership of the Grasp helper'
+    $legacy = '{"schema":1,"method":"standalone","version":"3.0.1"}'
+    [IO.File]::WriteAllText((Join-Path $destination $receiptFilename), $legacy)
+    $grasp = Join-Path $destination 'git-remote-grasp.exe'
+    [IO.File]::WriteAllText($grasp, 'independent helper')
+    $Repair = $true
+    Assert-Fails { Install-Binaries $destination $sources }
+    $Repair = $false
+    Assert-True ((Get-Content -LiteralPath $grasp -Raw) -eq 'independent helper') 'legacy receipt adopted a Grasp helper'
+    Remove-Item -LiteralPath $grasp
+    Install-Binaries $destination $sources
+    Assert-True (Test-Receipt $destination -RequireGrasp) 'upgrade did not record Grasp ownership'
     Remove-Item -LiteralPath (Join-Path $destination 'git-remote-nostr.exe')
     Install-Binaries $destination $sources
     Assert-True (Test-Path -LiteralPath (Join-Path $destination 'git-remote-nostr.exe')) 'helper was not repaired'
@@ -139,9 +150,10 @@ try {
         foreach ($binary in $binaryNames) { Copy-Item -LiteralPath $sources[$binary] -Destination (Join-Path $obsoleteFixture $binary) }
         Write-Receipt $obsoleteFixture
         function Get-GitHelper {
-            if (Test-Path -LiteralPath (Join-Path $obsoleteFixture 'git-remote-nostr.exe')) { return (Join-Path $obsoleteFixture 'git-remote-nostr.exe') }
-            if ($anotherConflict) { return (Join-Path $temporary 'third/git-remote-nostr.exe') }
-            return (Join-Path $destination 'git-remote-nostr.exe')
+            param([string]$HelperName)
+            if (Test-Path -LiteralPath (Join-Path $obsoleteFixture "$HelperName.exe")) { return (Join-Path $obsoleteFixture "$HelperName.exe") }
+            if ($anotherConflict -and $HelperName -eq 'git-remote-grasp') { return (Join-Path $temporary 'third/git-remote-grasp.exe') }
+            return (Join-Path $destination "$HelperName.exe")
         }
         if ($anotherConflict) { Assert-Fails { Consolidate-Standalone $destination $obsoleteFixture } }
         else { Consolidate-Standalone $destination $obsoleteFixture }
@@ -189,11 +201,14 @@ try {
 
     # Corrupt receipts require explicit repair.
     [IO.File]::WriteAllText((Join-Path $destination $receiptFilename), 'broken')
+    [IO.File]::WriteAllText($grasp, 'pre-existing helper')
     Assert-Fails { Install-Binaries $destination $sources }
+    Assert-True ((Get-Content -LiteralPath $grasp -Raw) -eq 'pre-existing helper') 'changed helper without -Repair'
     $Repair = $true
     Install-Binaries $destination $sources
     $Repair = $false
-    Assert-True (Test-Receipt $destination) 'receipt was not repaired'
+    Assert-True (Test-Receipt $destination -RequireGrasp) 'receipt was not repaired'
+    Assert-True ((Get-BinaryVersion $grasp) -eq 'v3.0.1') '-Repair did not replace the Grasp helper'
 
     # Fail the second move and verify all original bytes are restored.
     [IO.File]::WriteAllText((Join-Path $destination 'ngit.exe'), 'ngit 1.6.0')

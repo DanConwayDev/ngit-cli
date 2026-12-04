@@ -23,6 +23,7 @@ RUN find -mmin -2 -type f
 RUN mkdir -p /out/ && \
   find target \(  \
       -path '*/release/git-remote-nostr' -o \
+      -path '*/release/git-remote-grasp' -o \
       -path '*/release/ngit'  \
     \) -exec mv -v {} /out/ \;
 

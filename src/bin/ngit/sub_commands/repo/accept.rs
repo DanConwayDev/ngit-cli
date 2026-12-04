@@ -377,9 +377,7 @@ fn print_completion_message(git_repo: &Repo, repo_coordinate: Nip19Coordinate) {
     let origin_is_nostr = git_repo
         .git_repo
         .find_remote("origin")
-        .ok()
-        .and_then(|r| r.url().map(std::string::ToString::to_string).ok())
-        .is_some_and(|url| url.starts_with("nostr://"));
+        .is_ok_and(|r| r.url().is_ok_and(ngit::git::nostr_url::is_repository_url));
     if origin_is_nostr {
         println!("your announcement has been published to nostr. you can now push updates.");
     } else {

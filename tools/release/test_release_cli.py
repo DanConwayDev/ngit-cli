@@ -12,10 +12,10 @@ import release_cli
 
 
 class ReleaseCLI(unittest.TestCase):
-    def fixture(self, root, symlink=False):
+    def fixture(self, root, symlink=False, names=("ngit", "git-remote-nostr", "git-remote-grasp")):
         path = root / "ngit-x86_64-unknown-linux-musl.tar.gz"
         with tarfile.open(path, "w:gz") as archive:
-            for name in ("ngit", "git-remote-nostr"):
+            for name in names:
                 member = tarfile.TarInfo(name)
                 data = f"verified {name}".encode()
                 member.size = len(data)
@@ -34,7 +34,7 @@ class ReleaseCLI(unittest.TestCase):
             with patch.object(release_cli.subprocess, "run") as run:
                 with release_cli.environment(release) as env:
                     directory = Path(env["PATH"].split(os.pathsep)[0])
-                    for name in ("ngit", "git-remote-nostr"):
+                    for name in ("ngit", "git-remote-nostr", "git-remote-grasp"):
                         self.assertEqual((directory / name).read_bytes(), f"verified {name}".encode())
                         self.assertEqual((directory / name).stat().st_mode & 0o777, 0o755)
                     self.assertEqual(os.environ.get("PATH"), original_path)
@@ -42,6 +42,14 @@ class ReleaseCLI(unittest.TestCase):
                     self.assertEqual(run.call_args_list[1].args[0], [str(directory / "ngit"), "release", "publish", "--help"])
                     self.assertTrue(all(c.kwargs["env"] == env for c in run.call_args_list))
                 self.assertFalse(directory.exists())
+
+    def test_repair_can_use_a_signed_two_binary_release(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            names = ("ngit", "git-remote-nostr")
+            release = self.fixture(Path(temporary), names=names)
+            with patch.object(release_cli.subprocess, "run"), release_cli.environment(release) as env:
+                directory = Path(env["PATH"].split(os.pathsep)[0])
+                self.assertEqual({p.name for p in directory.iterdir()}, set(names))
 
     def test_failed_cli_check_cleans_up_before_yield(self):
         with tempfile.TemporaryDirectory() as temporary:

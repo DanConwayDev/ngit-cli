@@ -17,10 +17,10 @@ use crate::output_mode::is_quiet;
 /// Installing a named `git-remote-<scheme>` helper is treated as consent for
 /// repository announcements to invoke it. These schemes are exceptions:
 ///
-/// - `nostr` would recursively launch `git-remote-nostr`;
+/// - `nostr` and `grasp` would recursively launch ngit;
 /// - `fd` is Git's internal bridge to inherited file descriptors;
 /// - `ws` and `wss` are reserved by ngit for GRASP server base URLs.
-const BLOCKED_HELPER_SCHEMES: &[&str] = &["nostr", "fd", "ws", "wss"];
+const BLOCKED_HELPER_SCHEMES: &[&str] = &["nostr", "grasp", "fd", "ws", "wss"];
 
 /// Whether Git, rather than libgit2, should handle this URL.
 ///
@@ -41,8 +41,8 @@ pub(crate) fn validate_clone_url(url: &str) -> Result<()> {
     };
 
     match scheme.to_ascii_lowercase().as_str() {
-        "nostr" => bail!(
-            "`nostr` URLs cannot be used as git server clone URLs because they would recursively invoke git-remote-nostr"
+        "nostr" | "grasp" => bail!(
+            "`{scheme}` URLs cannot be used as git server clone URLs because they would recursively invoke git-remote-{scheme}"
         ),
         "fd" => bail!(
             "`fd` URLs cannot be used as git server clone URLs because git-remote-fd is an internal file-descriptor transport"
@@ -57,9 +57,12 @@ pub(crate) fn validate_clone_url(url: &str) -> Result<()> {
 /// Reject schemes that are invalid even where websocket GRASP bases are
 /// accepted.
 pub(crate) fn validate_git_server_argument(url: &str) -> Result<()> {
-    if dispatch_scheme(url)
-        .is_some_and(|scheme| matches!(scheme.to_ascii_lowercase().as_str(), "nostr" | "fd"))
-    {
+    if dispatch_scheme(url).is_some_and(|scheme| {
+        matches!(
+            scheme.to_ascii_lowercase().as_str(),
+            "nostr" | "grasp" | "fd"
+        )
+    }) {
         validate_clone_url(url)?;
     }
     Ok(())
@@ -622,6 +625,8 @@ mod tests {
             "ftp://example.com/project.git",
             "nostr://npub1example/project",
             "nostr::npub1example/project",
+            "grasp://npub1example/project",
+            "grasp::npub1example/project",
             "FD::0,1/project",
             "ws://relay.example.com",
             "WSS://relay.example.com",

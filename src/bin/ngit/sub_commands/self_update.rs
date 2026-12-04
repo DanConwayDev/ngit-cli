@@ -65,7 +65,9 @@ pub async fn launch(args: &UpdateArgs) -> Result<()> {
                 ngit::self_update::Installation::External(external)
                     if external.manager == "cargo" =>
                 {
-                    require_consistent_installation(&lookup)?;
+                    let target_lookup =
+                        ngit::install_lookup::inspect_release(&current_exe, &update.version).await;
+                    require_consistent_installation(&target_lookup)?;
                     update_with_cargo(&update, &external, newer_candidate.as_deref()).await?;
                     report_installation(&current_exe, &update.version).await;
                 }
@@ -191,7 +193,7 @@ fn print_newer_candidate_notice(selected: Option<&str>, newer: Option<&str>) {
 async fn report_installation(executable: &std::path::Path, version: &str) {
     // On Unix current_exe may point at the old inode after replacement; use
     // the original install location captured before the update instead.
-    match ngit::install_lookup::inspect(executable).await {
+    match ngit::install_lookup::inspect_release(executable, version).await {
         Ok(mut lookup) => {
             lookup.check_version(version).await;
             for warning in lookup.warnings {

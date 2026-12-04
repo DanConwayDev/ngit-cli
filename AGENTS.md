@@ -8,7 +8,7 @@ Documentation for AI agents and automated tools working with the ngit codebase.
 
 - **Language**: Rust
 - **Type**: Command-line tool with git integration
-- **Architecture**: One implementation-bearing binary (`ngit`) plus a thin `git-remote-nostr` compatibility launcher, with shared library code
+- **Architecture**: One implementation-bearing binary (`ngit`) plus thin `git-remote-nostr` and experimental `git-remote-grasp` launchers, with shared library code
 - **Key Dependencies**: nostr-sdk, git2, clap, tokio
 
 ### Core Concepts
@@ -24,7 +24,8 @@ Documentation for AI agents and automated tools working with the ngit codebase.
 ngit/
 ├── src/
 │   ├── bin/
-│   │   ├── git_remote_nostr.rs  # Compatibility launcher (re-invokes ngit)
+│   │   ├── git_remote_nostr.rs  # nostr:// launcher
+│   │   ├── git_remote_grasp.rs  # Experimental grasp:// launcher
 │   │   └── ngit/                # Main CLI tool
 │   │       ├── git_remote_helper/  # Git remote helper implementation
 │   │       │   ├── fetch.rs
@@ -68,7 +69,7 @@ ngit/
 
 ### Binaries
 
-- **`git-remote-nostr`**: Compatibility launcher that git discovers by name; it re-invokes `ngit`'s hidden remote-helper entry point so git can work with nostr:// URLs
+- Git discovers **`git-remote-nostr`** and **`git-remote-grasp`** by name. Both forward the original URL to the same hidden entry point in `ngit`.
 - **`ngit`**: Main CLI tool for managing nostr repositories; also hosts the remote-helper implementation (`src/bin/ngit/git_remote_helper/`)
 
 ## Development Guidelines
@@ -151,6 +152,7 @@ cargo build --release
 # Binaries will be in target/debug/ or target/release/
 # - ngit
 # - git-remote-nostr
+# - git-remote-grasp
 ```
 
 ## Common Tasks for Agents
@@ -446,7 +448,7 @@ src/lib/client.rs             # Nostr client
 src/lib/git_events.rs         # Git event handling
 src/bin/ngit/main.rs          # Main CLI entry point
 src/bin/ngit/git_remote_helper/ # Git remote helper implementation
-src/bin/git_remote_nostr.rs   # Compatibility launcher for the helper
+src/bin/remote_launcher/      # Shared launcher for both Git helpers
 tests/                        # Integration tests
 ```
 

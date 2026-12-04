@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check the embedded OpenSSL version in both binaries of a release archive.
+"""Check the embedded OpenSSL version in the binaries of a release archive.
 
 This is a packaging regression guard, not a substitute for platform runtime
 TLS tests or inspecting dynamic dependencies. The helper is a thin launcher
@@ -46,16 +46,16 @@ def verify(archive):
     if zipfile.is_zipfile(archive):
         with zipfile.ZipFile(archive) as source:
             binaries = {Path(name).name: source.read(name) for name in source.namelist()
-                        if Path(name).name in ("ngit.exe", "git-remote-nostr.exe")}
-        names = ("ngit.exe", "git-remote-nostr.exe")
+                        if Path(name).name in ("ngit.exe", "git-remote-nostr.exe", "git-remote-grasp.exe")}
+        names = ("ngit.exe", "git-remote-nostr.exe", "git-remote-grasp.exe")
     else:
         with tarfile.open(archive) as source:
             binaries = {Path(member.name).name: source.extractfile(member).read()
                         for member in source.getmembers() if member.isfile()
-                        and Path(member.name).name in ("ngit", "git-remote-nostr")}
-        names = ("ngit", "git-remote-nostr")
+                        and Path(member.name).name in ("ngit", "git-remote-nostr", "git-remote-grasp")}
+        names = ("ngit", "git-remote-nostr", "git-remote-grasp")
     if set(binaries) != set(names):
-        raise ValueError("Archive must contain both ngit and git-remote-nostr")
+        raise ValueError("Archive must contain ngit and both Git remote helpers")
     for name in names:
         versions = set(re.findall(rb"OpenSSL (\d+\.\d+\.\d+[a-z]?)\b", binaries[name]))
         slices = macho_slices(binaries[name]) if name == "ngit" else None

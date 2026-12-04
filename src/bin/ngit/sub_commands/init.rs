@@ -1207,7 +1207,7 @@ fn resolve_fields(
         if let Ok(url) = git_repo.get_origin_url() {
             if let Ok(fetch_url) = convert_clone_url_to_https(&url) {
                 vec![fetch_url]
-            } else if url.starts_with("nostr://") {
+            } else if ngit::git::nostr_url::is_repository_url(&url) {
                 vec![]
             } else {
                 vec![url]
@@ -2972,7 +2972,7 @@ pub(super) fn repository_relay_only(git_repo: &Repo, repo_ref: &RepoRef) -> bool
 /// repointed at the nostr URL. Skipped when another remote already
 /// carries the URL; failures only mean the URL isn't preserved.
 fn preserve_replaced_origin_remote(git_repo: &Repo, previous_url: &str) {
-    if previous_url.starts_with("nostr://") {
+    if ngit::git::nostr_url::is_repository_url(previous_url) {
         return;
     }
     if let Ok(remotes) = git_repo.git_repo.remotes() {

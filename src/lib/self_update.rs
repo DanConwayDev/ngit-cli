@@ -28,6 +28,7 @@ use crate::{
 pub const INSTALL_RECEIPT_FILENAME: &str = ".ngit-install-receipt.json";
 const INSTALL_RECEIPT_SCHEMA: u32 = 1;
 const STANDALONE_METHOD: &str = "standalone";
+const RELEASE_BINARIES: [&str; 3] = ["ngit", "git-remote-nostr", "git-remote-grasp"];
 
 #[derive(Clone, Debug)]
 pub enum UpdateDiscovery {
@@ -83,10 +84,38 @@ pub struct InstalledUpdate {
 }
 
 #[derive(Debug, Deserialize, Serialize)]
-struct InstallReceipt {
+pub(crate) struct InstallReceipt {
     schema: u32,
     method: String,
-    version: String,
+    pub(crate) version: String,
+    // Old standalone installers accept only the original three receipt fields.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) grasp_helper: bool,
+}
+
+impl InstallReceipt {
+    pub(crate) fn read(path: &Path) -> Result<Self> {
+        let bytes = fs::read(path).context("failed to read standalone installer receipt")?;
+        let receipt: Self = serde_json::from_slice(&bytes).context(
+            "standalone installer receipt is invalid JSON; rerun the pinned installer with its repair option (--repair on Unix, -Repair on Windows)",
+        )?;
+        ensure!(
+            receipt.schema == INSTALL_RECEIPT_SCHEMA,
+            "unsupported standalone installer receipt schema {}",
+            receipt.schema
+        );
+        ensure!(
+            receipt.method == STANDALONE_METHOD,
+            "unsupported installer receipt method {:?}",
+            receipt.method
+        );
+        Ok(receipt)
+    }
+}
+
+/// Published versions through v3.2.0 shipped only the Nostr helper.
+pub fn release_has_grasp_helper(version: &str) -> Result<bool> {
+    Ok(Version::parse(version)? > Version::new(3, 2, 0))
 }
 
 pub async fn discover_update(
@@ -271,20 +300,7 @@ pub fn classify_installation(current_exe: &Path, latest: &str) -> Result<Install
         }));
     }
 
-    let receipt: InstallReceipt = serde_json::from_slice(
-        &fs::read(&receipt_path).context("failed to read standalone installer receipt")?,
-    )
-    .context("standalone installer receipt is invalid JSON; rerun the pinned installer with its repair option (--repair on Unix, -Repair on Windows)")?;
-    ensure!(
-        receipt.schema == INSTALL_RECEIPT_SCHEMA,
-        "unsupported standalone installer receipt schema {}",
-        receipt.schema
-    );
-    ensure!(
-        receipt.method == STANDALONE_METHOD,
-        "unsupported installer receipt method {:?}",
-        receipt.method
-    );
+    InstallReceipt::read(&receipt_path)?;
     ensure!(
         executable.file_stem() == Some(OsStr::new("ngit")),
         "the installer receipt is beside an executable not named ngit"
@@ -312,6 +328,7 @@ fn executable_name(name: &'static str) -> &'static str {
         match name {
             "ngit" => "ngit.exe",
             "git-remote-nostr" => "git-remote-nostr.exe",
+            "git-remote-grasp" => "git-remote-grasp.exe",
             _ => name,
         }
     } else {
@@ -382,6 +399,12 @@ async fn install_cargo_with_command(
     let git_remote_nostr = directory.join(executable_name("git-remote-nostr"));
     verify_binary_version(&ngit, &format!("ngit {version}"))?;
     verify_binary_version(&git_remote_nostr, &format!("v{version}"))?;
+    if release_has_grasp_helper(version)? {
+        verify_binary_version(
+            &directory.join(executable_name("git-remote-grasp")),
+            &format!("v{version}"),
+        )?;
+    }
     Ok(InstalledUpdate {
         version: version.to_string(),
         ngit,
@@ -409,8 +432,6 @@ async fn install_update_unix(
     installation: &StandaloneInstallation,
     update: &AvailableUpdate,
 ) -> Result<InstalledUpdate> {
-    use std::os::unix::fs::PermissionsExt;
-
     let _lock = InstallLock::acquire(&installation.directory)?;
     let staging = tempfile::Builder::new()
         .prefix(".ngit-update-")
@@ -442,32 +463,57 @@ async fn install_update_unix(
     let staged = staging.path().join("bin");
     fs::create_dir(&staged)?;
     extract_binaries(&archive, &downloaded.filename, &staged)?;
-    let staged_ngit = staged.join(executable_name("ngit"));
-    let staged_remote = staged.join(executable_name("git-remote-nostr"));
-    for binary in [&staged_ngit, &staged_remote] {
-        ensure!(
-            binary.is_file(),
-            "release archive is missing {}",
-            binary.display()
-        );
-        fs::set_permissions(binary, fs::Permissions::from_mode(0o755))?;
-    }
-    verify_binary_version(&staged_ngit, &format!("ngit {}", update.version))?;
-    verify_binary_version(&staged_remote, &format!("v{}", update.version))?;
-
-    replace_binaries(
-        [
-            (&staged_ngit, &installation.ngit),
-            (&staged_remote, &installation.git_remote_nostr),
-        ],
-        &update.version,
-        &installation.receipt,
-    )?;
+    install_staged_binaries(installation, &staged, &update.version)?;
     Ok(InstalledUpdate {
         version: update.version.clone(),
         ngit: installation.ngit.clone(),
         git_remote_nostr: installation.git_remote_nostr.clone(),
     })
+}
+
+#[cfg(unix)]
+fn install_staged_binaries(
+    installation: &StandaloneInstallation,
+    staged: &Path,
+    version: &str,
+) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    // Read ownership under the installation lock, after any prior update.
+    let receipt = InstallReceipt::read(&installation.receipt)?;
+    let mut replacements = Vec::new();
+    for name in RELEASE_BINARIES {
+        let binary = staged.join(executable_name(name));
+        let target = installation.directory.join(executable_name(name));
+        if name == "git-remote-grasp" {
+            if !binary.exists() && !release_has_grasp_helper(version)? {
+                if receipt.grasp_helper {
+                    replacements.push((None, target));
+                }
+                continue;
+            }
+            if !receipt.grasp_helper {
+                match target.symlink_metadata() {
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e).context("cannot inspect Grasp helper destination"),
+                    Ok(_) => bail!(
+                        "refusing to overwrite {} without an installer receipt for this helper",
+                        target.display()
+                    ),
+                }
+            }
+        }
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o755))
+            .with_context(|| format!("cannot prepare {name} from release archive"))?;
+        let prefix = if name == "ngit" { "ngit " } else { "v" };
+        verify_binary_version(&binary, &format!("{prefix}{version}"))?;
+        replacements.push((Some(binary), target));
+    }
+    let replacements = replacements
+        .iter()
+        .map(|(source, target)| (source.as_deref(), target.as_path()))
+        .collect::<Vec<_>>();
+    replace_binaries(&replacements, version, &installation.receipt)
 }
 
 #[cfg(unix)]
@@ -516,7 +562,7 @@ fn extract_zip_binaries(archive: &Path, destination: &Path) -> Result<()> {
         let Some(name) = enclosed.file_name().and_then(OsStr::to_str) else {
             continue;
         };
-        if ![executable_name("ngit"), executable_name("git-remote-nostr")].contains(&name) {
+        if !RELEASE_BINARIES.map(executable_name).contains(&name) {
             continue;
         }
         ensure!(
@@ -528,8 +574,9 @@ fn extract_zip_binaries(archive: &Path, destination: &Path) -> Result<()> {
         output.sync_all()?;
     }
     ensure!(
-        found.len() == 2,
-        "release archive does not contain both ngit binaries"
+        found.contains(executable_name("ngit"))
+            && found.contains(executable_name("git-remote-nostr")),
+        "release archive must contain ngit and git-remote-nostr"
     );
     Ok(())
 }
@@ -547,7 +594,7 @@ fn extract_tar_gz_binaries(archive: &Path, destination: &Path) -> Result<()> {
         let Some(name) = path.file_name().and_then(OsStr::to_str) else {
             continue;
         };
-        if ![executable_name("ngit"), executable_name("git-remote-nostr")].contains(&name) {
+        if !RELEASE_BINARIES.map(executable_name).contains(&name) {
             continue;
         }
         ensure!(
@@ -559,8 +606,9 @@ fn extract_tar_gz_binaries(archive: &Path, destination: &Path) -> Result<()> {
         output.sync_all()?;
     }
     ensure!(
-        found.len() == 2,
-        "release archive does not contain both ngit binaries"
+        found.contains(executable_name("ngit"))
+            && found.contains(executable_name("git-remote-nostr")),
+        "release archive must contain ngit and git-remote-nostr"
     );
     Ok(())
 }
@@ -588,7 +636,7 @@ fn verify_binary_version(binary: &Path, expected: &str) -> Result<()> {
 
 #[cfg(unix)]
 fn replace_binaries(
-    replacements: [(&Path, &Path); 2],
+    replacements: &[(Option<&Path>, &Path)],
     version: &str,
     receipt_path: &Path,
 ) -> Result<()> {
@@ -605,10 +653,14 @@ fn replace_binaries(
         );
     }
 
-    let mut installed = [false; 2];
+    let mut installed = vec![false; replacements.len()];
     let result = (|| -> Result<()> {
         for ((_, target), backup) in replacements.iter().zip(&backups) {
             match target.symlink_metadata() {
+                Ok(metadata) if metadata.is_dir() => bail!(
+                    "standalone binary path is a directory: {}",
+                    target.display()
+                ),
                 Ok(_) => fs::rename(target, backup)
                     .with_context(|| format!("failed to stage backup for {}", target.display()))?,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -619,11 +671,16 @@ fn replace_binaries(
             }
         }
         for (index, (staged, target)) in replacements.iter().enumerate() {
+            let Some(staged) = staged else { continue };
             fs::rename(staged, target)
                 .with_context(|| format!("failed to install {}", target.display()))?;
             installed[index] = true;
         }
-        write_receipt(receipt_path, version)?;
+        let grasp_helper = replacements.iter().any(|(source, target)| {
+            source.is_some()
+                && target.file_name() == Some(OsStr::new(executable_name("git-remote-grasp")))
+        });
+        write_receipt(receipt_path, version, grasp_helper)?;
         Ok(())
     })();
 
@@ -657,10 +714,11 @@ fn replace_binaries(
     Ok(())
 }
 
-fn write_receipt(path: &Path, version: &str) -> Result<()> {
+fn write_receipt(path: &Path, version: &str, grasp_helper: bool) -> Result<()> {
     let receipt = InstallReceipt {
         schema: INSTALL_RECEIPT_SCHEMA,
         method: STANDALONE_METHOD.to_string(),
+        grasp_helper,
         version: version.to_string(),
     };
     let temporary = path.with_extension(format!("tmp-{}", std::process::id()));
@@ -702,7 +760,7 @@ mod tests {
         let remote = temp.path().join(executable_name("git-remote-nostr"));
         fs::write(&ngit, b"binary").unwrap();
         fs::write(&remote, b"binary").unwrap();
-        write_receipt(&temp.path().join(INSTALL_RECEIPT_FILENAME), "2.6.3").unwrap();
+        write_receipt(&temp.path().join(INSTALL_RECEIPT_FILENAME), "2.6.3", false).unwrap();
 
         let Installation::Standalone(installation) = classify_installation(&ngit, "3.0.0").unwrap()
         else {
@@ -846,12 +904,62 @@ chmod +x "$TEST_BIN_DIR/ngit" "$TEST_BIN_DIR/git-remote-nostr"
 
     #[cfg(unix)]
     #[test]
+    fn update_manages_grasp_only_after_installing_it() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let bin = temp.path();
+        let ngit = bin.join("ngit");
+        let grasp = bin.join("git-remote-grasp");
+        let receipt = bin.join(INSTALL_RECEIPT_FILENAME);
+        fs::write(&ngit, b"old CLI")?;
+        fs::write(
+            &receipt,
+            br#"{"schema":1,"method":"standalone","version":"3.2.0"}"#,
+        )?;
+        fs::write(&grasp, b"independent helper")?;
+        let Installation::Standalone(installation) = classify_installation(&ngit, "3.3.0")? else {
+            panic!("expected a standalone installation");
+        };
+        let stage = |version: &str, helpers: &[&str]| -> Result<PathBuf> {
+            let staged = bin.join(version);
+            fs::create_dir(&staged)?;
+            for &name in helpers {
+                let prefix = if name == "ngit" { "ngit " } else { "v" };
+                fs::write(
+                    staged.join(name),
+                    format!("#!/bin/sh\necho '{prefix}{version}'\n"),
+                )?;
+            }
+            Ok(staged)
+        };
+        let new = stage("3.3.0", &RELEASE_BINARIES)?;
+        let old = stage("3.1.0", &["ngit", "git-remote-nostr"])?;
+        let error = install_staged_binaries(&installation, &new, "3.3.0").unwrap_err();
+        assert!(error.to_string().contains("refusing to overwrite"));
+        assert_eq!(fs::read(&ngit)?, b"old CLI");
+        install_staged_binaries(&installation, &old, "3.1.0")?;
+        assert_eq!(fs::read(&grasp)?, b"independent helper");
+        assert!(!InstallReceipt::read(&receipt)?.grasp_helper);
+
+        fs::remove_file(&grasp)?;
+        install_staged_binaries(&installation, &new, "3.3.0")?;
+        assert!(grasp.is_file());
+        assert!(InstallReceipt::read(&receipt)?.grasp_helper);
+        let downgrade = stage("3.2.0", &["ngit", "git-remote-nostr"])?;
+        install_staged_binaries(&installation, &downgrade, "3.2.0")?;
+        assert!(!grasp.exists());
+        let legacy_receipt: serde_json::Value = serde_json::from_slice(&fs::read(&receipt)?)?;
+        assert!(legacy_receipt.get("grasp_helper").is_none());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn missing_helper_can_be_repaired_by_a_standalone_update() {
         let temp = tempfile::tempdir().unwrap();
         let ngit = temp.path().join("ngit");
         let receipt = temp.path().join(INSTALL_RECEIPT_FILENAME);
         fs::write(&ngit, b"old").unwrap();
-        write_receipt(&receipt, "1.6.0").unwrap();
+        write_receipt(&receipt, "1.6.0", false).unwrap();
         let Installation::Standalone(installation) = classify_installation(&ngit, "3.0.1").unwrap()
         else {
             panic!("standalone receipt was not recognized");
@@ -861,9 +969,12 @@ chmod +x "$TEST_BIN_DIR/ngit" "$TEST_BIN_DIR/git-remote-nostr"
         fs::write(&staged_ngit, b"new").unwrap();
         fs::write(&staged_helper, b"helper").unwrap();
         replace_binaries(
-            [
-                (&staged_ngit, &ngit),
-                (&staged_helper, &installation.git_remote_nostr),
+            &[
+                (Some(staged_ngit.as_path()), &ngit),
+                (
+                    Some(staged_helper.as_path()),
+                    &installation.git_remote_nostr,
+                ),
             ],
             "3.0.1",
             &receipt,
@@ -885,7 +996,7 @@ chmod +x "$TEST_BIN_DIR/ngit" "$TEST_BIN_DIR/git-remote-nostr"
 
     #[cfg(unix)]
     #[test]
-    fn extracts_only_the_two_binaries_from_a_tarball() {
+    fn extracts_only_the_release_binaries_from_a_tarball() {
         let temp = tempfile::tempdir().unwrap();
         let archive_path = temp.path().join("ngit.tar.gz");
         let encoder = flate2::write::GzEncoder::new(
@@ -896,6 +1007,10 @@ chmod +x "$TEST_BIN_DIR/ngit" "$TEST_BIN_DIR/git-remote-nostr"
         for (path, body) in [
             ("release/bin/ngit", b"new ngit".as_slice()),
             ("release/bin/git-remote-nostr", b"new helper".as_slice()),
+            (
+                "release/bin/git-remote-grasp",
+                b"new grasp helper".as_slice(),
+            ),
             ("release/README.md", b"ignored".as_slice()),
         ] {
             let mut header = tar::Header::new_gnu();
@@ -915,6 +1030,10 @@ chmod +x "$TEST_BIN_DIR/ngit" "$TEST_BIN_DIR/git-remote-nostr"
             fs::read(destination.join("git-remote-nostr")).unwrap(),
             b"new helper"
         );
+        assert_eq!(
+            fs::read(destination.join("git-remote-grasp")).unwrap(),
+            b"new grasp helper"
+        );
         assert!(!destination.join("README.md").exists());
     }
 
@@ -930,10 +1049,13 @@ chmod +x "$TEST_BIN_DIR/ngit" "$TEST_BIN_DIR/git-remote-nostr"
         fs::write(&staged_ngit, b"new ngit").unwrap();
         fs::write(&ngit, b"old ngit").unwrap();
         fs::write(&remote, b"old helper").unwrap();
-        write_receipt(&receipt, "2.6.3").unwrap();
+        write_receipt(&receipt, "2.6.3", false).unwrap();
 
         let result = replace_binaries(
-            [(&staged_ngit, &ngit), (&missing_staged_remote, &remote)],
+            &[
+                (Some(staged_ngit.as_path()), &ngit),
+                (Some(missing_staged_remote.as_path()), &remote),
+            ],
             "3.0.0",
             &receipt,
         );
@@ -962,7 +1084,10 @@ chmod +x "$TEST_BIN_DIR/ngit" "$TEST_BIN_DIR/git-remote-nostr"
         fs::create_dir(&staged_helper).unwrap();
         fs::create_dir(&receipt).unwrap();
         let error = replace_binaries(
-            [(&staged_ngit, &ngit), (&staged_helper, &helper)],
+            &[
+                (Some(staged_ngit.as_path()), &ngit),
+                (Some(staged_helper.as_path()), &helper),
+            ],
             "3.0.1",
             &receipt,
         )

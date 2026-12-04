@@ -61,7 +61,7 @@ Available metadata is:
 
 - `--title TEXT`;
 - `--description TEXT` or `--description-file PATH`;
-- `--source URL`, accepting `https://` archives/repositories and `nostr://`
+- `--source URL`, accepting `https://` archives/repositories and `nostr://` or experimental `grasp://`
   repositories;
 - `--fallback SITE_PATH`, mapping an existing HTML file in the build output to
   `/404.html` for single-page applications and custom not-found handling.
