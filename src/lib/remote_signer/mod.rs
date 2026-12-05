@@ -372,15 +372,14 @@ impl NostrConnect {
             };
             if let ClientNotification::Event { event, .. } = notification {
                 if event.kind == Kind::NostrConnect && event.pubkey == remote_signer_public_key {
-                    let msg: String =
-                        nip44::decrypt(secret_key, &event.pubkey, event.content.as_str())?;
-                    let msg: NostrConnectMessage = NostrConnectMessage::from_json(msg)?;
-
-                    tracing::debug!("Received NIP46 message: '{msg}'");
-
-                    if req_id == msg.id() && msg.is_response() {
-                        let response: NostrConnectResponse = msg.to_response(req.method())?;
-
+                    // The subscription can carry traffic for other operations. Only a
+                    // decoded response with our request ID can finish this request.
+                    let Ok(plaintext) =
+                        nip44::decrypt(secret_key, &event.pubkey, event.content.as_str())
+                    else {
+                        continue;
+                    };
+                    if let Some(response) = decode_response(&plaintext, &req_id, &req)? {
                         if response.is_auth_url() {
                             if let (Some(auth_url), Some(handler)) =
                                 (response.error, &self.auth_url_handler)
@@ -532,6 +531,37 @@ impl NostrConnect {
     /// Completely shutdown
     pub async fn shutdown(self) {
         self.client.shutdown().await
+    }
+}
+
+/// Ignore unrelated traffic, but a malformed reply with our ID is terminal.
+fn decode_response(
+    plaintext: &str,
+    request_id: &str,
+    request: &NostrConnectRequest,
+) -> Result<Option<NostrConnectResponse>, Error> {
+    match NostrConnectMessage::from_json(plaintext) {
+        Ok(msg) if msg.id() == request_id && msg.is_response() => {
+            Ok(Some(msg.to_response(request.method())?))
+        }
+        Ok(_) => Ok(None),
+        Err(_) => {
+            #[derive(serde::Deserialize)]
+            struct MessageId {
+                id: String,
+            }
+
+            if serde_json::from_str::<MessageId>(plaintext).is_ok_and(|msg| msg.id == request_id) {
+                return Err(Error::new(
+                    ErrorKind::Invalid,
+                    format!(
+                        "the remote signer returned a malformed {} response. Check the signer logs.",
+                        request.method()
+                    ),
+                ));
+            }
+            Ok(None)
+        }
     }
 }
 
@@ -711,6 +741,17 @@ impl AsyncNip44 for NostrConnect {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn malformed_replies_only_fail_the_request_they_identify() {
+        let req = NostrConnectRequest::Ping;
+        let malformed = r#"{"id":"current","result":false,"error":"sensitive reason"}"#;
+        let error = decode_response(malformed, "current", &req).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Invalid);
+        assert!(!error.to_string().contains("sensitive reason"));
+        assert!(decode_response(malformed, "other", &req).unwrap().is_none());
+        assert!(decode_response("{", "current", &req).unwrap().is_none());
+    }
 
     #[tokio::test(start_paused = true)]
     async fn monitor_preserves_the_full_automatic_delivery_window() {

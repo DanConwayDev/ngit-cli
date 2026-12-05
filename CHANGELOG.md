@@ -43,6 +43,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Remote signing keeps waiting when a malformed NIP-46 notification cannot
+  be tied to the pending request. A malformed reply carrying the request ID
+  fails immediately.
+
 - Global login and logout edit the file that holds the active login when both
   user Git configs exist. A new selection follows Git’s global write path.
   If another global login would mask a direct replacement or its npub, ngit explains
