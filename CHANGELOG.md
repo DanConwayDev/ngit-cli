@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.3.0] - 2026-12-05
+
+Add experimental `grasp://` remotes and live CI watching, support the revised
+local signer protocol, and fix remote signing failures during manifest publication.
+This release also updates security-sensitive dependencies and the ngit-grasp
+integration fixture.
+
 ### Security
 
 - Update Rustls to 0.23.47 for upstream TLS 1.3 early-data and QUIC
