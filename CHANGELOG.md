@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- Update Rustls to 0.23.47 for upstream TLS 1.3 early-data and QUIC
+  handshake checks. ngit continues to use the Ring provider.
+
+- Update Nostr dependencies for upstream fixes to NIP-46 signer response
+  and signature verification, authorization URLs and NIP-05 address
+  validation. Refresh the test relay for its NIP-42 authentication fix.
+
+- Build downloadable Unix archives with OpenSSL 3.5.10 LTS, which includes
+  upstream security fixes from the November and December advisories.
+
+- Update the locked URL parser to 2.5.9 for the upstream stack overflow
+  in origin calculation (RUSTSEC-2026-0592).
+
 ### Added
 
 - Add experimental `grasp://` Git remotes. Git uses only the repository’s
@@ -19,6 +34,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `ci status --watch` to follow updates.
 
 ### Changed
+
+- Run integration tests against the ngit-grasp 3.2.0 release-preparation
+  commit. Its dependency updates include the patched URL parser.
+
+- Refresh the Nix build inputs. Linux and Apple Silicon packages now use
+  zlib 1.4.
 
 - Speak the revised NIP-5F local signer protocol, where signers have no
   default account. Log in with `ngit account login --socket [npub]`: the
@@ -49,6 +70,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An empty remote signing result for an nsite manifest or other event now
   identifies the event kind and distinguishes an explicit rejection from a
   missing signature.
+
+- Update ZIP parsing for APK metadata and self-update archives to pick up
+  corrected file-header lengths and handling of multi-disk directories.
+
+- Update the HTTP/2 transport to honor sensitive-header marking when a
+  header value already appears in the compression table.
 
 - Global login and logout edit the file that holds the active login when both
   user Git configs exist. A new selection follows Git’s global write path.

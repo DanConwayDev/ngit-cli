@@ -425,8 +425,8 @@ async fn a_delegated_job_and_a_signer_with_no_context_are_labelled_separately() 
     );
 
     assert_eq!(
-        json["ci"]["coverage"], "partial",
-        "an unsettled identity lookup leaves the view incomplete: {json}"
+        json["ci"]["coverage"], "complete",
+        "the fixture has no profile identities and its host:port is not a NIP-05 domain: {json}"
     );
     assert_eq!(
         outdated(&json).len(),

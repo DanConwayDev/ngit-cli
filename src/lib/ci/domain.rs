@@ -152,9 +152,7 @@ pub fn repository_grasp_domains(clone_urls: &[String]) -> Vec<String> {
 /// The wrapper adds only what the domain ladder needs on top of the typed
 /// address: the value is trimmed and lowercased before parsing, so a domain
 /// a repository names in one case matches the one a profile declares in
-/// another; and an address with no local part or no domain is rejected,
-/// because [`Nip05Address::parse`] reads `@example.com` as a name of `""`,
-/// which names nobody. The parsed address is what the lookup resolves, so
+/// another. The parsed address is what the lookup resolves, so
 /// the identifier is never parsed a second time on the way to the network.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Nip05Identity {
@@ -1037,6 +1035,7 @@ pub(crate) mod tests {
         assert_eq!(Nip05Identity::parse(""), None);
         assert_eq!(Nip05Identity::parse("@grasp.example"), None);
         assert_eq!(Nip05Identity::parse("act-1@"), None);
+        assert_eq!(Nip05Identity::parse("../operator@grasp.example"), None);
         // A domain no `.well-known` URL can be built from names no document,
         // so it is not a candidate rather than a lookup that must fail.
         assert_eq!(Nip05Identity::parse("act-1@not a domain"), None);
@@ -1333,21 +1332,9 @@ pub(crate) mod tests {
     fn cache_entries_never_escape_the_cache_directory() {
         let dir = TempDir::new().unwrap();
         let cache = Nip05Cache::in_dir(dir.path());
-        let signer = Keys::generate();
-        // A local part is free-form, so a hostile one reaches the cache.
-        cache
-            .put(
-                &address("../../etc/passwd@grasp.example"),
-                CachedLookup::Resolved(signer.public_key()),
-                ts(100),
-            )
-            .unwrap();
-        let entries: Vec<PathBuf> = fs::read_dir(dir.path())
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .collect();
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].parent(), Some(dir.path()));
+        // Exercise the filename encoder independently of NIP-05 validation.
+        let path = cache.path("../operator@grasp.example");
+        assert_eq!(path.parent(), Some(dir.path()));
     }
 
     #[tokio::test]

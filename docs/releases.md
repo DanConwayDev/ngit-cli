@@ -481,7 +481,7 @@ result when a maintainer runs it.
 
 ## OpenSSL in downloadable archives
 
-The Unix archive workflow builds checksum-pinned OpenSSL 3.5.9 LTS with
+The Unix archive workflow builds checksum-pinned OpenSSL 3.5.10 LTS with
 `tools/release/build-openssl.py` and statically links it through
 `openssl-sys`'s target-specific `OPENSSL_DIR`, `OPENSSL_STATIC`, and
 `OPENSSL_NO_VENDOR` settings. Keep these settings even though Cargo enables

@@ -15,7 +15,7 @@ def elf(machine=62):
     data = bytearray(64)
     data[:6] = b"\x7fELF\x02\x01"
     struct.pack_into("<H", data, 18, machine)
-    return bytes(data) + b"OpenSSL 3.5.9\0"
+    return bytes(data) + b"OpenSSL 3.5.10\0"
 
 
 class Archives(unittest.TestCase):

@@ -35,21 +35,17 @@
           ngit-package = self.packages.${system}.default;
         };
         manifest = pkgs.lib.importTOML ./Cargo.toml;
-        # Pin the v3.1.1 release.
-        ngitGraspRevision = "244fb453746fa199a0a956ee90d4fe21adb02383";
-        # The pinned repository contains Gitlinks without .gitmodules entries.
-        # Nix 2.34 and 2.35 disagree about whether their empty directories are
-        # retained in a flake Git input, producing different NAR hashes for the
-        # same commit. fetchgit gives us a stable tracked-file checkout instead.
+        # Pin the 3.2.0 release-preparation commit on the fixture mirror.
+        ngitGraspRevision = "004849fe76e83488542d284bbea7911dc63a4e41";
         ngitGraspSource = pkgs.fetchgit {
           url = "https://gitnostr.com/npub15qydau2hjma6ngxkl2cyar74wzyjshvl65za5k5rl69264ar2exs5cyejr/ngit-grasp.git";
           rev = ngitGraspRevision;
-          hash = "sha256-wIVmeNrYPBlPt/c9oZnOfHTAgcZeDxnR5+F8qN/tfZk=";
+          hash = "sha256-NYUyqiCKmtpsaX9H9XOZ2OEh89nk1Yt3z4iOnI+NjCA=";
           fetchSubmodules = false;
         };
         ngit-grasp-pkg = pkgs.rustPlatform.buildRustPackage {
           pname = "ngit-grasp";
-          version = "3.1.1";
+          version = "3.2.0";
           src = ngitGraspSource;
           NGIT_BUILD_REVISION = ngitGraspRevision;
           cargoLock.lockFile = "${ngitGraspSource}/Cargo.lock";
