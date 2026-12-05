@@ -107,7 +107,8 @@ async fn resend_refreshes_envelope_and_accepts_a_late_original_response() -> Res
         None,
     )?);
     connect.non_secure_set_user_public_key(user.public_key())?;
-    let unsigned = EventBuilder::new(Kind::TextNote, "unchanged signing payload")
+    let unsigned = EventBuilder::new(ngit::nsite::NSITE_ROOT_KIND, "")
+        .tag(Tag::custom("path", ["/index.html", &"ab".repeat(32)]))
         .finalize_unsigned(user.public_key());
     let expected = user.sign_event(unsigned.clone())?;
     let mut progress = connect.progress();
@@ -137,6 +138,18 @@ async fn resend_refreshes_envelope_and_accepts_a_late_original_response() -> Res
     )
     .await?;
     let (original, request) = next_request(&mut notifications, &signer).await?;
+    // The signer subscription can receive a malformed envelope before the
+    // matching reply. It has no request ID and must not cancel this signature.
+    let ciphertext = nip44::encrypt(
+        signer.secret_key(),
+        &app.public_key(),
+        "{",
+        nip44::Version::V2,
+    )?;
+    let malformed = EventBuilder::new(Kind::NostrConnect, ciphertext)
+        .tag(Tag::public_key(app.public_key()))
+        .finalize(&signer)?;
+    wire.send_event(&malformed).await?;
     connect.resend_request(original.id);
     let (resent, repeated) = next_request(&mut notifications, &signer).await?;
     assert_ne!(resent.id, original.id);
