@@ -46,6 +46,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Remote signing keeps waiting when a malformed NIP-46 notification cannot
   be tied to the pending request. A malformed reply carrying the request ID
   fails immediately.
+- An empty remote signing result for an nsite manifest or other event now
+  identifies the event kind and distinguishes an explicit rejection from a
+  missing signature.
 
 - Global login and logout edit the file that holds the active login when both
   user Git configs exist. A new selection follows Git’s global write path.

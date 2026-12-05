@@ -542,7 +542,7 @@ fn decode_response(
 ) -> Result<Option<NostrConnectResponse>, Error> {
     match NostrConnectMessage::from_json(plaintext) {
         Ok(msg) if msg.id() == request_id && msg.is_response() => {
-            Ok(Some(msg.to_response(request.method())?))
+            parse_response(msg, request).map(Some)
         }
         Ok(_) => Ok(None),
         Err(_) => {
@@ -563,6 +563,38 @@ fn decode_response(
             Ok(None)
         }
     }
+}
+
+/// Classify a matched signing reply before decoding the result as event JSON.
+fn parse_response(
+    msg: NostrConnectMessage,
+    request: &NostrConnectRequest,
+) -> Result<NostrConnectResponse, Error> {
+    if let (
+        NostrConnectRequest::SignEvent(unsigned),
+        NostrConnectMessage::Response { result, error, .. },
+    ) = (request, &msg)
+    {
+        if result.as_deref() == Some("") || (result.is_none() && error.is_none()) {
+            let kind = unsigned.kind.as_u16();
+            let tags = unsigned.tags.len();
+            // Only report information from the local draft. A remote error may
+            // quote the signed payload or include private signer details.
+            return if error.is_some() {
+                Ok(NostrConnectResponse::with_error(format!(
+                    "the remote signer rejected sign_event for kind {kind} ({tags} tags) with an empty result. Check the signer logs for the reason."
+                )))
+            } else {
+                Err(Error::new(
+                    ErrorKind::Invalid,
+                    format!(
+                        "the remote signer returned no signed event or error for kind {kind} ({tags} tags). Check the signer's sign_event response."
+                    ),
+                ))
+            };
+        }
+    }
+    Ok(msg.to_response(request.method())?)
 }
 
 async fn get_remote_signer_public_key(
@@ -751,6 +783,39 @@ mod tests {
         assert!(!error.to_string().contains("sensitive reason"));
         assert!(decode_response(malformed, "other", &req).unwrap().is_none());
         assert!(decode_response("{", "current", &req).unwrap().is_none());
+    }
+
+    #[test]
+    fn sign_event_distinguishes_empty_results_rejections_and_auth_challenges() {
+        let reply = |result: Option<&str>, error: Option<&str>| NostrConnectMessage::Response {
+            id: "request".into(),
+            result: result.map(str::to_owned),
+            error: error.map(str::to_owned),
+        };
+        let keys = Keys::generate();
+        let draft = EventBuilder::new(crate::nsite::NSITE_ROOT_KIND, "")
+            .finalize_unsigned(keys.public_key());
+        let request = NostrConnectRequest::SignEvent(draft);
+        for result in [None, Some("")] {
+            let error = parse_response(reply(result, None), &request).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::Invalid);
+            assert!(error.to_string().contains("kind 15128"));
+        }
+        let rejected =
+            parse_response(reply(Some(""), Some("sensitive signer details")), &request).unwrap();
+        assert!(rejected.result.is_none());
+        let error = rejected.error.unwrap();
+        assert!(error.contains("rejected sign_event"));
+        assert!(!error.contains("sensitive signer details"));
+        let ordinary = parse_response(reply(None, Some("signing denied")), &request).unwrap();
+        assert_eq!(ordinary.error.as_deref(), Some("signing denied"));
+        let challenge = parse_response(
+            reply(Some("auth_url"), Some("https://example.com/auth")),
+            &request,
+        )
+        .unwrap();
+        assert!(challenge.is_auth_url());
+        assert!(parse_response(reply(Some("{"), None), &request).is_err());
     }
 
     #[tokio::test(start_paused = true)]
