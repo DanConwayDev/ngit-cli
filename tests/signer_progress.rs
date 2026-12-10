@@ -6,7 +6,7 @@ use anyhow::{Result, bail};
 use ngit::remote_signer::{ConnectProgress, NostrConnect};
 use nostr::prelude::*;
 use nostr_sdk::relay::EventSendStatus;
-use test_harness::{Harness, LocalRelayBuilderNip42};
+use test_harness::Harness;
 
 #[tokio::test]
 async fn reports_mixed_relay_outcomes_without_claiming_a_signer_response() -> Result<()> {
@@ -15,7 +15,7 @@ async fn reports_mixed_relay_outcomes_without_claiming_a_signer_response() -> Re
         env!("CARGO_BIN_EXE_git-remote-nostr"),
     )
     .with_relay("accepting")
-    .with_relay_nip42("rejecting", LocalRelayBuilderNip42::write())
+    .with_relay_rejecting_writes("rejecting")
     .build()
     .await?;
     let accepting = RelayUrl::parse(harness.relay("accepting").url())?;

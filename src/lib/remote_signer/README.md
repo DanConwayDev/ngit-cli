@@ -12,6 +12,12 @@ and matching responses. Progress contains no request parameters or decrypted
 contents. Send outcomes describe relay acceptance, not signer receipt, and are
 available when the SDK finishes sending to the configured relays.
 
+The relay client authenticates to signer relays with the client keys, which
+are the recipient of every reply. As with ngit's other relays, it defers
+NIP-42 challenges until a request is rejected with `auth-required`. Upstream
+uses a client without an authenticator, so a signer relay that requires
+authentication drops the response subscription permanently.
+
 Remove this copy when upstream exposes equivalent progress instrumentation
 and bounded pending-request retries.
 

@@ -27,6 +27,8 @@ use retry::RETRY_INTERVAL;
 pub use retry::RetryStatus;
 use tokio::sync::{Mutex, MutexGuard, OnceCell, broadcast};
 
+use crate::relay_auth::DemandAuthTransport;
+
 /// Progress without sensitive message contents.
 #[derive(Debug, Clone)]
 pub enum ConnectProgress {
@@ -99,7 +101,17 @@ impl NostrConnect {
             }
         }
 
-        let client = Client::default();
+        crate::tls::install_default_crypto_provider();
+        // Signer relays may require NIP-42 before carrying kind-24133 traffic.
+        // Replies are addressed to the client key, so that is the identity the
+        // relay must see; the user's key cannot be used because signing its
+        // AUTH event would need a reply over this same connection. As on other
+        // relays, challenges are answered only after an auth-required
+        // rejection.
+        let client = ClientBuilder::default()
+            .websocket_transport(DemandAuthTransport::new(false))
+            .authenticator(SignerAuthenticator::new(client_keys.clone()))
+            .build();
         let subscription = subscription::SubscriptionProgress::new(client.notifications());
         Ok(Self {
             subscription: Arc::new(Mutex::new(subscription)),
@@ -773,6 +785,176 @@ impl AsyncNip44 for NostrConnect {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct AuthRelayLog {
+        auth_pubkeys: Vec<PublicKey>,
+        rejected_before_auth: bool,
+    }
+
+    /// A signer relay that rejects every read and write until NIP-42 succeeds,
+    /// and which answers NIP-46 requests as the remote signer itself.
+    async fn auth_required_signer_relay(
+        listener: tokio::net::TcpListener,
+        relay_url: RelayUrl,
+        signer_keys: Keys,
+        user_public_key: PublicKey,
+    ) -> AuthRelayLog {
+        use futures::SinkExt;
+        use serde_json::{Value, json};
+        use tokio_tungstenite::{accept_async, tungstenite::Message};
+
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut socket = accept_async(socket).await.unwrap();
+        // Challenge on connect, as `nak serve --auth --eager-auth` does.
+        socket
+            .send(Message::Text(
+                json!(["AUTH", "challenge"]).to_string().into(),
+            ))
+            .await
+            .unwrap();
+        let mut log = AuthRelayLog {
+            auth_pubkeys: Vec::new(),
+            rejected_before_auth: false,
+        };
+        let mut subscription: Option<String> = None;
+        let mut undelivered: Vec<Event> = Vec::new();
+        while let Some(Ok(message)) = socket.next().await {
+            if message.is_close() {
+                break;
+            }
+            let Ok(raw) = message.to_text() else { continue };
+            let Ok(message) = serde_json::from_str::<Value>(raw) else {
+                continue;
+            };
+            let authenticated = !log.auth_pubkeys.is_empty();
+            let mut replies = Vec::new();
+            match message[0].as_str() {
+                Some("AUTH") => {
+                    let event: Event = serde_json::from_value(message[1].clone()).unwrap();
+                    assert!(event.verify().is_ok());
+                    assert!(nostr::nips::nip42::is_valid_auth_event(
+                        &event,
+                        &relay_url,
+                        "challenge"
+                    ));
+                    log.auth_pubkeys.push(event.pubkey);
+                    replies.push(json!(["OK", event.id, true, ""]));
+                }
+                Some("REQ") => {
+                    let id = message[1].as_str().unwrap().to_owned();
+                    if authenticated {
+                        replies.push(json!(["EOSE", id]));
+                        for event in undelivered.drain(..) {
+                            replies.push(json!(["EVENT", id, event]));
+                        }
+                        subscription = Some(id);
+                    } else {
+                        log.rejected_before_auth = true;
+                        replies.push(json!(["CLOSED", id, "auth-required: signer relay"]));
+                    }
+                }
+                Some("EVENT") => {
+                    let event: Event = serde_json::from_value(message[1].clone()).unwrap();
+                    if !authenticated {
+                        log.rejected_before_auth = true;
+                        replies.push(json!([
+                            "OK",
+                            event.id,
+                            false,
+                            "auth-required: signer relay"
+                        ]));
+                    } else {
+                        replies.push(json!(["OK", event.id, true, ""]));
+                        let plaintext =
+                            nip44::decrypt(signer_keys.secret_key(), &event.pubkey, &event.content)
+                                .unwrap();
+                        let request = NostrConnectMessage::from_json(plaintext).unwrap();
+                        let id = request.id().to_string();
+                        let result = match request.to_request().unwrap() {
+                            NostrConnectRequest::Connect { .. } => ResponseResult::Ack,
+                            NostrConnectRequest::GetPublicKey => {
+                                ResponseResult::GetPublicKey(user_public_key)
+                            }
+                            other => panic!("unexpected request {:?}", other.method()),
+                        };
+                        let response = NostrConnectEventBuilder::new(
+                            event.pubkey,
+                            NostrConnectMessage::response(
+                                id,
+                                NostrConnectResponse::with_result(result),
+                            ),
+                        )
+                        .finalize(&signer_keys)
+                        .unwrap();
+                        match &subscription {
+                            Some(id) => replies.push(json!(["EVENT", id, response])),
+                            None => undelivered.push(response),
+                        }
+                    }
+                }
+                _ => {}
+            }
+            for reply in replies {
+                socket
+                    .send(Message::Text(reply.to_string().into()))
+                    .await
+                    .unwrap();
+            }
+        }
+        log
+    }
+
+    #[tokio::test]
+    async fn signer_relay_requiring_auth_is_authenticated_with_client_key_on_demand() {
+        crate::tls::install_default_crypto_provider();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay_url =
+            RelayUrl::parse(&format!("ws://{}", listener.local_addr().unwrap())).unwrap();
+        let signer_keys = Keys::generate();
+        let user_public_key = Keys::generate().public_key();
+        let client_keys = Keys::generate();
+        let relay = tokio::spawn(auth_required_signer_relay(
+            listener,
+            relay_url.clone(),
+            signer_keys.clone(),
+            user_public_key,
+        ));
+        let connect = NostrConnect::new(
+            NostrConnectUri::Bunker {
+                remote_signer_public_key: signer_keys.public_key(),
+                relays: vec![relay_url],
+                secret: None,
+            },
+            client_keys.clone(),
+            Duration::from_secs(10),
+            None,
+        )
+        .unwrap();
+
+        let public_key =
+            tokio::time::timeout(Duration::from_secs(10), connect.get_public_key_async())
+                .await
+                .expect("signer reply over the auth-required relay")
+                .unwrap();
+        assert_eq!(public_key, user_public_key);
+
+        connect.client.disconnect().await;
+        let log = tokio::time::timeout(Duration::from_secs(10), relay)
+            .await
+            .expect("relay connection closes")
+            .unwrap();
+        assert!(
+            log.rejected_before_auth,
+            "the eager challenge must wait for an auth-required rejection"
+        );
+        assert!(!log.auth_pubkeys.is_empty());
+        assert!(
+            log.auth_pubkeys
+                .iter()
+                .all(|public_key| *public_key == client_keys.public_key()),
+            "the signer relay must only see the client key"
+        );
+    }
 
     #[test]
     fn malformed_replies_only_fail_the_request_they_identify() {

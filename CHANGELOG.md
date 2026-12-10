@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Remote signing works through signer relays that require NIP-42
+  authentication for NIP-46 traffic, such as `wss://auth.nostr1.com` and
+  `nak serve --auth`. ngit authenticates to the relays in the bunker URI with
+  its local client key, the key the signer's replies are addressed to, and
+  only after a relay rejects a request with `auth-required`. Previously the
+  response subscription was dropped and the request timed out.
+
 ## [3.3.0] - 2026-12-05
 
 Add experimental `grasp://` remotes and live CI watching, support the revised

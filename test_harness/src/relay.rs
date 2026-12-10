@@ -9,11 +9,11 @@
 //! The listener and its connection tasks remain owned until the last fixture
 //! clone drops. Startup transfers the original reservation without rebinding.
 
-use std::sync::Arc;
+use std::{future::Future, net::SocketAddr, pin::Pin, sync::Arc};
 
 use anyhow::{Context, Result};
 use nostr_sdk::{
-    local_relay::{LocalRelay, LocalRelayBuilderNip42},
+    local_relay::{LocalRelay, LocalRelayBuilderNip42, WritePolicy, WritePolicyResult},
     prelude::*,
 };
 
@@ -21,6 +21,30 @@ use crate::{port::PortReservation, query};
 
 mod listener;
 use listener::ListenerTask;
+
+/// How a vanilla relay admits clients and events.
+#[derive(Clone, Debug)]
+pub(crate) enum RelayAccess {
+    Open,
+    Nip42(LocalRelayBuilderNip42),
+    /// Reject every write for a reason unrelated to authentication.
+    RejectWrites,
+}
+
+#[derive(Debug)]
+struct RejectWrites;
+
+impl WritePolicy for RejectWrites {
+    fn admit_event<'a>(
+        &'a self,
+        _event: &'a Event,
+        _addr: &'a SocketAddr,
+    ) -> Pin<Box<dyn Future<Output = WritePolicyResult> + Send + 'a>> {
+        Box::pin(async {
+            WritePolicyResult::reject(MachineReadablePrefix::Blocked, "test relay rejects writes")
+        })
+    }
+}
 
 /// A vanilla nostr relay bound to a fixed loopback port.
 ///
@@ -43,7 +67,7 @@ impl VanillaRelay {
     pub(crate) async fn start(
         role: impl Into<String>,
         reservation: PortReservation,
-        nip42: Option<LocalRelayBuilderNip42>,
+        access: RelayAccess,
     ) -> Result<Self> {
         let role = role.into();
         let listener = reservation.into_std_listener();
@@ -56,8 +80,10 @@ impl VanillaRelay {
         // Embedded connections must validate NIP-42 against the reserved
         // listener, not an unrelated address allocated by the SDK.
         let mut builder = LocalRelay::builder().addr(addr.ip()).port(addr.port());
-        if let Some(nip42) = nip42 {
-            builder = builder.nip42(nip42);
+        match access {
+            RelayAccess::Open => {}
+            RelayAccess::Nip42(nip42) => builder = builder.nip42(nip42),
+            RelayAccess::RejectWrites => builder = builder.write_policy(RejectWrites),
         }
         let relay = builder.build();
         let task = ListenerTask::start(listener, relay.clone());
@@ -104,7 +130,7 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(10), async {
             let reservation = reserve_port().unwrap();
             let address = format!("127.0.0.1:{}", reservation.port());
-            let relay = VanillaRelay::start("lifetime", reservation, None)
+            let relay = VanillaRelay::start("lifetime", reservation, RelayAccess::Open)
                 .await
                 .unwrap();
             assert_eq!(relay.url(), format!("ws://{address}"));
@@ -139,7 +165,7 @@ mod tests {
                 let reservation = reserve_port().unwrap();
                 let port = reservation.port();
                 starts.spawn(async move {
-                    let relay = VanillaRelay::start("parallel", reservation, None)
+                    let relay = VanillaRelay::start("parallel", reservation, RelayAccess::Open)
                         .await
                         .unwrap();
                     assert_eq!(relay.url(), format!("ws://127.0.0.1:{port}"));
