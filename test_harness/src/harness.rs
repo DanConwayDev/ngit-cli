@@ -22,7 +22,11 @@ use nostr_sdk::{
 use tempfile::TempDir;
 
 use crate::{
-    grasp::GraspServer, port, relay::VanillaRelay, repo::Repo, vanilla_git_server::VanillaGitServer,
+    grasp::GraspServer,
+    port,
+    relay::{RelayAccess, VanillaRelay},
+    repo::Repo,
+    vanilla_git_server::VanillaGitServer,
 };
 
 /// Per-role relay + grasp roster + injected env, ready to drive ngit
@@ -344,7 +348,7 @@ impl Harness {
 pub struct HarnessBuilder {
     /// Each entry is `(role_label, nip42_options)`. Standard relays have no
     /// NIP-42 gate; auth-policy tests provide read/write requirements.
-    relay_roles: Vec<(String, Option<LocalRelayBuilderNip42>)>,
+    relay_roles: Vec<(String, RelayAccess)>,
     /// Each entry is `(role_label, grasp06_enabled, private_member,
     /// base_path)`. `grasp06_enabled` is `true` when registered via
     /// [`with_grasp_server_grasp06`][Self::with_grasp_server_grasp06];
@@ -380,7 +384,15 @@ impl HarnessBuilder {
     /// accepted but won't be injected into ngit's env — useful for tests
     /// that publish to a relay ngit shouldn't know about.
     pub fn with_relay(mut self, role: impl Into<String>) -> Self {
-        self.relay_roles.push((role.into(), None));
+        self.relay_roles.push((role.into(), RelayAccess::Open));
+        self
+    }
+
+    /// Register a vanilla relay that rejects every event with `blocked:`,
+    /// a refusal that authentication cannot lift.
+    pub fn with_relay_rejecting_writes(mut self, role: impl Into<String>) -> Self {
+        self.relay_roles
+            .push((role.into(), RelayAccess::RejectWrites));
         self
     }
 
@@ -390,7 +402,8 @@ impl HarnessBuilder {
         role: impl Into<String>,
         nip42: LocalRelayBuilderNip42,
     ) -> Self {
-        self.relay_roles.push((role.into(), Some(nip42)));
+        self.relay_roles
+            .push((role.into(), RelayAccess::Nip42(nip42)));
         self
     }
 
@@ -515,14 +528,15 @@ impl HarnessBuilder {
             .iter()
             .any(|(role, _)| role == "signer_fallback")
         {
-            self.relay_roles.push(("signer_fallback".to_string(), None));
+            self.relay_roles
+                .push(("signer_fallback".to_string(), RelayAccess::Open));
         }
 
         let mut relays: BTreeMap<String, Vec<VanillaRelay>> = BTreeMap::new();
-        for (role, nip42) in self.relay_roles {
+        for (role, access) in self.relay_roles {
             let reservation = port::reserve_port()
                 .with_context(|| format!("failed to reserve port for relay role {role:?}"))?;
-            let relay = VanillaRelay::start(role.clone(), reservation, nip42)
+            let relay = VanillaRelay::start(role.clone(), reservation, access)
                 .await
                 .with_context(|| format!("failed to start relay for role {role:?}"))?;
             relays.entry(role).or_default().push(relay);
