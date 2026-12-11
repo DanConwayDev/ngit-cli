@@ -2354,6 +2354,7 @@ dependencies = [
  "assert_cmd",
  "async-trait",
  "async-utility",
+ "async-wsocket",
  "auth-git2",
  "base64 0.23.1",
  "bech32",

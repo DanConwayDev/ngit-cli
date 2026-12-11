@@ -27,7 +27,7 @@ use std::{
     sync::{Arc, Mutex, RwLock},
 };
 
-use futures::StreamExt;
+use futures::{SinkExt, StreamExt};
 use nostr::prelude::{Event, IntoEventBuilder, RelayUrl, Url, nip42::ClientAuthentication};
 use nostr_sdk::{
     authenticator::Authenticator,
@@ -36,7 +36,7 @@ use nostr_sdk::{
         DefaultWebsocketTransport, WebSocketSink, WebSocketStream, WebSocketTransport,
     },
 };
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
 
 use crate::signer::NgitSigner;
 
@@ -148,6 +148,43 @@ impl RelayAuthPolicy {
     }
 }
 
+// Closing this channel marks the end of the WebSocket that received the OK.
+type RejectedSocket = watch::Receiver<()>;
+type RejectionSender = watch::Sender<Option<RejectedSocket>>;
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct AuthRejections(Arc<Mutex<HashMap<Url, RejectionSender>>>);
+
+impl AuthRejections {
+    fn for_relay(&self, url: &Url) -> RejectionSender {
+        self.0
+            .lock()
+            .unwrap()
+            .entry(url.clone())
+            .or_insert_with(|| watch::channel(None).0)
+            .clone()
+    }
+
+    pub(crate) async fn rejected_disconnect(&self, url: &RelayUrl) {
+        let mut rejections = self.for_relay(url.into()).subscribe();
+        // changed() only sees rejections received during this fetch. The
+        // receiver it carries belongs to the specific rejected socket, even
+        // if the SDK has already reconnected by the time the fetch is polled.
+        loop {
+            rejections.changed().await.expect("client owns the sender");
+            let mut socket = rejections
+                .borrow_and_update()
+                .clone()
+                .expect("rejected socket");
+            // A new AUTH supersedes the rejection. Only closing the socket
+            // with that rejection outstanding interrupts the fetch.
+            if socket.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+}
+
 /// Defer unsolicited AUTH challenges until a request actually needs auth.
 /// The SDK authenticates immediately on every challenge and reports failures
 /// to active subscriptions, even when those subscriptions allow public reads.
@@ -157,11 +194,20 @@ impl RelayAuthPolicy {
 #[derive(Debug)]
 pub(crate) struct DemandAuthTransport {
     proactive: bool,
+    rejections: Option<AuthRejections>,
 }
 
 impl DemandAuthTransport {
     pub(crate) fn new(proactive: bool) -> Self {
-        Self { proactive }
+        Self {
+            proactive,
+            rejections: None,
+        }
+    }
+
+    pub(crate) fn report_rejections(mut self, sender: AuthRejections) -> Self {
+        self.rejections = Some(sender);
+        self
     }
 }
 
@@ -172,15 +218,63 @@ enum AuthMessage {
     Other,
 }
 
-fn classify_auth_message(raw: &str) -> AuthMessage {
-    // Decode only the message name before deciding whether to inspect the
-    // full frame. Ordinary events never need a second payload decode. Using
-    // the JSON decoder also handles whitespace and escaped message strings.
+// Decode just the command name on the ordinary EVENT/REQ path.
+fn message_name(raw: &str) -> Option<String> {
     use serde::Deserialize;
-    let Some(fields) = raw.trim_start().strip_prefix('[') else {
-        return AuthMessage::Other;
-    };
-    let Ok(kind) = String::deserialize(&mut serde_json::Deserializer::from_str(fields)) else {
+    let fields = raw.trim_start().strip_prefix('[')?;
+    String::deserialize(&mut serde_json::Deserializer::from_str(fields)).ok()
+}
+
+// The SDK also emits AuthenticationFailed for a missing acknowledgement or a
+// local policy refusal. Only a negative OK for this socket's outgoing AUTH
+// proves the relay rejected it.
+fn observe_auth_rejections(
+    sink: WebSocketSink,
+    stream: WebSocketStream,
+    rejected: RejectionSender,
+) -> (WebSocketSink, WebSocketStream) {
+    use nostr::prelude::{ClientMessage, RelayMessage};
+
+    let pending = Arc::new(Mutex::new(None));
+    let outgoing = Arc::clone(&pending);
+    let (socket, _) = watch::channel(());
+    let next_auth = socket.clone();
+    let sink: WebSocketSink = Box::pin(sink.with(move |message: async_wsocket::Message| {
+        if let async_wsocket::Message::Text(raw) = &message {
+            if message_name(raw).as_deref() == Some("AUTH") {
+                if let Ok(ClientMessage::Auth(event)) = ClientMessage::from_json(raw) {
+                    let mut pending = outgoing.lock().unwrap();
+                    next_auth.send_replace(());
+                    *pending = Some(event.id);
+                }
+            }
+        }
+        futures::future::ready(Ok(message))
+    }));
+    let stream = stream.inspect(move |frame| {
+        let Ok(async_wsocket::Message::Text(raw)) = frame else {
+            return;
+        };
+        if pending.lock().unwrap().is_none() || message_name(raw).as_deref() != Some("OK") {
+            return;
+        }
+        let Ok(RelayMessage::Ok {
+            event_id, status, ..
+        }) = RelayMessage::from_json(raw)
+        else {
+            return;
+        };
+        let mut pending = pending.lock().unwrap();
+        let matched = pending.take_if(|id| *id == event_id);
+        if matched.is_some() && !status {
+            let _ = rejected.send(Some(socket.subscribe()));
+        }
+    });
+    (sink, Box::pin(stream))
+}
+
+fn classify_auth_message(raw: &str) -> AuthMessage {
+    let Some(kind) = message_name(raw) else {
         return AuthMessage::Other;
     };
     if !matches!(kind.as_str(), "AUTH" | "CLOSED" | "OK") {
@@ -254,6 +348,10 @@ impl WebSocketTransport for DemandAuthTransport {
     > {
         Box::pin(async move {
             let (sink, stream) = DefaultWebsocketTransport.connect(url, proxy).await?;
+            let (sink, stream) = match &self.rejections {
+                Some(sender) => observe_auth_rejections(sink, stream, sender.for_relay(url)),
+                None => (sink, stream),
+            };
             if self.proactive {
                 return Ok((sink, stream));
             }
@@ -589,6 +687,49 @@ mod tests {
 
     fn attach_keys(policy: &RelayAuthPolicy, keys: &Keys) {
         policy.set_signer(Arc::new(NgitSigner::Keys(keys.clone())));
+    }
+
+    #[tokio::test]
+    async fn only_an_outstanding_rejection_on_the_closing_socket_ends_a_fetch() {
+        use async_wsocket::Message;
+        use futures::{FutureExt, stream};
+        use nostr::prelude::{ClientMessage, EventId, FinalizeEvent};
+
+        let url = url("ws://localhost");
+        let auth = ClientAuthentication::new("challenge", url.clone())
+            .into_event_builder()
+            .finalize(&Keys::generate())
+            .unwrap();
+        let unrelated = EventId::from_byte_array([0; 32]);
+        let outgoing = Message::Text(ClientMessage::auth(auth.clone()).as_json());
+        for (id, accepted, retry_auth, expect_failure) in [
+            (unrelated, false, false, false),
+            (auth.id, true, false, false),
+            (auth.id, false, false, true),
+            (auth.id, false, true, false),
+        ] {
+            let observers = AuthRejections::default();
+            let outcome = observers.rejected_disconnect(&url);
+            tokio::pin!(outcome);
+            assert!(futures::poll!(&mut outcome).is_pending());
+            let reply = Message::Text(serde_json::json!(["OK", id, accepted, ""]).to_string());
+            let (mut sink, mut incoming) = observe_auth_rejections(
+                Box::pin(futures::sink::drain().sink_map_err(|never| match never {})),
+                Box::pin(stream::iter([Ok(reply)])),
+                observers.for_relay((&url).into()),
+            );
+            sink.send(outgoing.clone()).await.unwrap();
+            incoming.next().await.unwrap().unwrap();
+            assert!(
+                futures::poll!(&mut outcome).is_pending(),
+                "socket still open"
+            );
+            if retry_auth {
+                sink.send(outgoing.clone()).await.unwrap();
+            }
+            drop((sink, incoming));
+            assert_eq!(outcome.now_or_never().is_some(), expect_failure);
+        }
     }
 
     #[tokio::test(start_paused = true)]

@@ -16,6 +16,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   only after a relay rejects a request with `auth-required`. Previously the
   response subscription was dropped and the request timed out.
 
+- Private relay fetches report an authentication failure when the relay rejects
+  AUTH and disconnects before ngit observes that the connection was ready.
+
 ## [3.3.0] - 2026-12-05
 
 Add experimental `grasp://` remotes and live CI watching, support the revised

@@ -16,6 +16,8 @@ anyhow = "1.0.104"
 apk-info = "1.1.1"
 async-trait = "0.1.92"
 async-utility = "0.3"
+# Frame type used by nostr-sdk's WebSocket transport.
+async-wsocket = { version = "0.17", default-features = false }
 auth-git2 = "0.6.0"
 # `nostr` stopped re-exporting `bitcoin_hashes` at 0.45.0-alpha.8, but its
 # NIP-34 API still takes `bitcoin_hashes::sha1::Hash`. Keep this in step with
