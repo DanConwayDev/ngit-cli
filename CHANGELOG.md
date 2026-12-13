@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A force push of your own `pr/` branch updates its PR also when the branch
+  name contains characters such as `_` or `.`, or is longer than 60
+  characters. Previously ngit compared the pushed branch only with a name in
+  which these characters had become `-` and which was cut to 60 characters,
+  found no PR, and opened a second one.
+
 - Remote signing works through signer relays that require NIP-42
   authentication for NIP-46 traffic, such as `wss://auth.nostr1.com` and
   `nak serve --auth`. ngit authenticates to the relays in the bunker URI with
