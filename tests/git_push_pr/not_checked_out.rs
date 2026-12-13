@@ -61,30 +61,12 @@ struct Snapshot {
     other: CaseTips,
 }
 
-impl Snapshot {
-    /// The PR whose `c` tag is `tip`, if exactly one exists.
-    fn pr_with_tip(&self, tip: &str) -> Result<&Event> {
-        let matches: Vec<&Event> = self
-            .prs
-            .iter()
-            .filter(|event| tag_value(event, "c").as_deref() == Some(tip))
-            .collect();
-        match matches.as_slice() {
-            [event] => Ok(event),
-            _ => anyhow::bail!(
-                "expected exactly one KIND_PULL_REQUEST with c={tip}; found {}",
-                matches.len()
-            ),
-        }
-    }
-
-    /// The PR Updates whose `c` tag is `tip`.
-    fn updates_with_tip(&self, tip: &str) -> Vec<&Event> {
-        self.updates
-            .iter()
-            .filter(|event| tag_value(event, "c").as_deref() == Some(tip))
-            .collect()
-    }
+/// The events whose `c` tag is `tip`.
+fn events_with_tip<'a>(events: &'a [Event], tip: &str) -> Vec<&'a Event> {
+    events
+        .iter()
+        .filter(|event| tag_value(event, "c").as_deref() == Some(tip))
+        .collect()
 }
 
 static SNAPSHOT: OnceCell<Arc<Snapshot>> = OnceCell::const_new();
@@ -109,25 +91,11 @@ async fn snapshot() -> Arc<Snapshot> {
 // Arrange + act + capture
 // ---------------------------------------------------------------------------
 
-/// Write `file`, stage it and commit. With `amend`, replace the last commit.
-async fn commit_file(repo: &Repo, file: &str, content: &str, amend: bool) -> Result<()> {
+/// Write `file` with `content` and stage it.
+async fn write_and_stage(repo: &Repo, file: &str, content: &str) -> Result<()> {
     std::fs::write(repo.dir().join(file), content)
         .with_context(|| format!("failed to write {file}"))?;
-    repo.git_ok(["add", file], &format!("git add {file}"))
-        .await?;
-    if amend {
-        repo.git_ok(
-            ["commit", "--amend", "--no-edit", "--no-gpg-sign"],
-            &format!("git commit --amend ({file})"),
-        )
-        .await
-    } else {
-        repo.git_ok(
-            ["commit", "-m", &format!("add {file}"), "--no-gpg-sign"],
-            &format!("git commit {file}"),
-        )
-        .await
-    }
+    repo.git_ok(["add", file], &format!("git add {file}")).await
 }
 
 /// Point `pr/<name>` at `HEAD` without checking it out.
@@ -144,14 +112,24 @@ async fn point_branch_at_head(repo: &Repo, name: &str) -> Result<()> {
 async fn push_then_amend_and_force_push(repo: &Repo, name: &str) -> Result<CaseTips> {
     let file = format!("{name}.md");
 
-    commit_file(repo, &file, "first version\n", false).await?;
+    write_and_stage(repo, &file, "first version\n").await?;
+    repo.git_ok(
+        ["commit", "-m", &format!("add {file}"), "--no-gpg-sign"],
+        &format!("git commit {file}"),
+    )
+    .await?;
     point_branch_at_head(repo, name).await?;
     let first_tip = repo.rev_parse("HEAD").await?;
     repo.nostr_push(["origin", &format!("pr/{name}")])
         .await
         .with_context(|| format!("first nostr_push origin pr/{name} failed"))?;
 
-    commit_file(repo, &file, "amended version\n", true).await?;
+    write_and_stage(repo, &file, "amended version\n").await?;
+    repo.git_ok(
+        ["commit", "--amend", "--no-edit", "--no-gpg-sign"],
+        &format!("git commit --amend ({file})"),
+    )
+    .await?;
     point_branch_at_head(repo, name).await?;
     let amended_tip = repo.rev_parse("HEAD").await?;
     repo.nostr_push(["-f", "origin", &format!("pr/{name}")])
@@ -255,9 +233,10 @@ async fn capture_snapshot() -> Result<Snapshot> {
 #[tokio::test]
 async fn detached_pr_named_after_pushed_branch(#[future] snapshot: Arc<Snapshot>) -> Result<()> {
     let s = snapshot.await;
-    let pr = s.pr_with_tip(&s.detached.first_tip)?;
+    let prs = events_with_tip(&s.prs, &s.detached.first_tip);
+    assert_eq!(prs.len(), 1, "expected one PR for the first detached push");
     assert_eq!(
-        event_branch_name_tag(pr).as_deref(),
+        event_branch_name_tag(prs[0]).as_deref(),
         Some("detached"),
         "PR pushed from a detached HEAD should have branch-name \"detached\"",
     );
@@ -270,12 +249,13 @@ async fn detached_pr_named_after_pushed_branch(#[future] snapshot: Arc<Snapshot>
 #[tokio::test]
 async fn detached_force_push_updates_existing_pr(#[future] snapshot: Arc<Snapshot>) -> Result<()> {
     let s = snapshot.await;
-    let pr = s.pr_with_tip(&s.detached.first_tip)?;
+    let prs = events_with_tip(&s.prs, &s.detached.first_tip);
+    assert_eq!(prs.len(), 1, "expected one PR for the first detached push");
     assert!(
-        s.pr_with_tip(&s.detached.amended_tip).is_err(),
+        events_with_tip(&s.prs, &s.detached.amended_tip).is_empty(),
         "force push from a detached HEAD opened a second PR instead of a PR Update",
     );
-    let updates = s.updates_with_tip(&s.detached.amended_tip);
+    let updates = events_with_tip(&s.updates, &s.detached.amended_tip);
     assert_eq!(
         updates.len(),
         1,
@@ -283,7 +263,7 @@ async fn detached_force_push_updates_existing_pr(#[future] snapshot: Arc<Snapsho
     );
     assert_eq!(
         tag_value(updates[0], "E").as_deref(),
-        Some(pr.id.to_hex().as_str()),
+        Some(prs[0].id.to_hex().as_str()),
         "PR Update should reference the original PR in its `E` tag",
     );
     Ok(())
@@ -297,9 +277,10 @@ async fn other_branch_pr_named_after_pushed_branch(
     #[future] snapshot: Arc<Snapshot>,
 ) -> Result<()> {
     let s = snapshot.await;
-    let pr = s.pr_with_tip(&s.other.first_tip)?;
+    let prs = events_with_tip(&s.prs, &s.other.first_tip);
+    assert_eq!(prs.len(), 1, "expected one PR for the first `other` push");
     assert_eq!(
-        event_branch_name_tag(pr).as_deref(),
+        event_branch_name_tag(prs[0]).as_deref(),
         Some("other"),
         "PR pushed while `work` is checked out should have branch-name \"other\"",
     );
@@ -314,12 +295,13 @@ async fn other_branch_force_push_updates_existing_pr(
     #[future] snapshot: Arc<Snapshot>,
 ) -> Result<()> {
     let s = snapshot.await;
-    let pr = s.pr_with_tip(&s.other.first_tip)?;
+    let prs = events_with_tip(&s.prs, &s.other.first_tip);
+    assert_eq!(prs.len(), 1, "expected one PR for the first `other` push");
     assert!(
-        s.pr_with_tip(&s.other.amended_tip).is_err(),
+        events_with_tip(&s.prs, &s.other.amended_tip).is_empty(),
         "force push while `work` is checked out opened a second PR instead of a PR Update",
     );
-    let updates = s.updates_with_tip(&s.other.amended_tip);
+    let updates = events_with_tip(&s.updates, &s.other.amended_tip);
     assert_eq!(
         updates.len(),
         1,
@@ -327,7 +309,7 @@ async fn other_branch_force_push_updates_existing_pr(
     );
     assert_eq!(
         tag_value(updates[0], "E").as_deref(),
-        Some(pr.id.to_hex().as_str()),
+        Some(prs[0].id.to_hex().as_str()),
         "PR Update should reference the original PR in its `E` tag",
     );
     Ok(())

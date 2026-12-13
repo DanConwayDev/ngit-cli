@@ -48,8 +48,9 @@ use crate::{
 pub struct ProposalMetadata {
     pub target_branch: Option<String>,
     pub explicit_base: Option<Sha1Hash>,
-    /// Source of the `branch-name` tag of a new proposal, such as the pushed
-    /// `pr/` ref. When `None`, the checked-out branch is used.
+    /// Source of the `branch-name` tag on the proposal events that carry one,
+    /// such as the pushed `pr/` ref. When `None`, the checked-out branch is
+    /// used.
     pub branch_name: Option<String>,
 }
 

@@ -734,7 +734,7 @@ fn branch_name_tag_value(name: &str) -> Option<String> {
     )
 }
 
-/// The `branch-name` tag value for a new proposal. It comes from
+/// The `branch-name` tag value for proposal events. It comes from
 /// `branch_name` when given, such as the pushed `pr/` ref, and else from the
 /// checked-out branch.
 fn proposal_branch_name(git_repo: &Repo, branch_name: Option<&str>) -> Option<String> {
