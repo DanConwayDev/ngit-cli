@@ -606,10 +606,10 @@ pub async fn generate_unsigned_pr_or_update_event(
                     )),
                     Tag::public_key(root_proposal.unwrap().pubkey),
                 ]
-            } else if let Some(branch_name_tag) =
-                make_branch_name_tag_from_check_out_branch(git_repo)
+            } else if let Some(branch_name) =
+                proposal_branch_name(git_repo, proposal_metadata.branch_name.as_deref())
             {
-                vec![branch_name_tag]
+                vec![Tag::from(Nip34Tag::BranchName(branch_name))]
             } else {
                 vec![]
             },
@@ -717,28 +717,30 @@ fn make_proposal_metadata_tags(metadata: &crate::push::ProposalMetadata) -> Vec<
     tags
 }
 
-fn make_branch_name_tag_from_check_out_branch(git_repo: &Repo) -> Option<Tag> {
-    if let Ok(branch_name) = git_repo.get_checked_out_branch_name() {
-        if !branch_name.eq("main")
-            && !branch_name.eq("master")
-            && !branch_name.eq("origin/main")
-            && !branch_name.eq("origin/master")
-        {
-            Some(Tag::from(Nip34Tag::BranchName(
-                if let Some(branch_name) = branch_name.strip_prefix("pr/") {
-                    branch_name.to_string()
-                } else {
-                    branch_name
-                }
-                .chars()
-                .take(60)
-                .collect::<String>(),
-            )))
-        } else {
-            None
-        }
-    } else {
-        None
+/// The `branch-name` tag value for a branch or ref name: without
+/// `refs/heads/` and `pr/`, at most 60 characters. `None` for default branch
+/// names.
+fn branch_name_tag_value(name: &str) -> Option<String> {
+    let name = name.strip_prefix("refs/heads/").unwrap_or(name);
+    if ["main", "master", "origin/main", "origin/master"].contains(&name) {
+        return None;
+    }
+    Some(
+        name.strip_prefix("pr/")
+            .unwrap_or(name)
+            .chars()
+            .take(60)
+            .collect(),
+    )
+}
+
+/// The `branch-name` tag value for a new proposal. It comes from
+/// `branch_name` when given, such as the pushed `pr/` ref, and else from the
+/// checked-out branch.
+fn proposal_branch_name(git_repo: &Repo, branch_name: Option<&str>) -> Option<String> {
+    match branch_name {
+        Some(name) => branch_name_tag_value(name),
+        None => branch_name_tag_value(&git_repo.get_checked_out_branch_name().ok()?),
     }
 }
 
@@ -751,9 +753,11 @@ pub async fn generate_cover_letter_and_patch_events(
     repo_ref: &RepoRef,
     root_proposal_id: &Option<String>,
     mentions: &[nostr::prelude::Tag],
+    branch_name: Option<&str>,
     ordering_reference: Option<&Event>,
 ) -> Result<Vec<nostr::prelude::Event>> {
     let git_repo_path = git_repo.get_path().ok();
+    let branch_name = proposal_branch_name(git_repo, branch_name);
     let root_commit = git_repo
         .get_root_commit()
         .context("failed to get root commit of the repository")?;
@@ -816,9 +820,8 @@ pub async fn generate_cover_letter_and_patch_events(
                 // same name colliding a change like this, or the removal of this
                 // tag will require the actual branch name to be tracked so pulling
                 // and pushing still work
-                if let Some(branch_name_tag) = make_branch_name_tag_from_check_out_branch(git_repo)
-                {
-                    vec![branch_name_tag]
+                if let Some(branch_name) = &branch_name {
+                    vec![Tag::from(Nip34Tag::BranchName(branch_name.clone()))]
                 } else {
                     vec![]
                 },
@@ -865,28 +868,7 @@ pub async fn generate_cover_letter_and_patch_events(
                     Some(((i + 1).try_into()?, commits.len().try_into()?))
                 },
                 if events.is_empty() {
-                    if let Ok(branch_name) = git_repo.get_checked_out_branch_name() {
-                        if !branch_name.eq("main")
-                            && !branch_name.eq("master")
-                            && !branch_name.eq("origin/main")
-                            && !branch_name.eq("origin/master")
-                        {
-                            Some(
-                                if let Some(branch_name) = branch_name.strip_prefix("pr/") {
-                                    branch_name.to_string()
-                                } else {
-                                    branch_name
-                                }
-                                .chars()
-                                .take(60)
-                                .collect::<String>(),
-                            )
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
+                    branch_name.clone()
                 } else {
                     None
                 },
@@ -1433,6 +1415,7 @@ mod tests {
         let metadata = crate::push::ProposalMetadata {
             target_branch: Some("release/2.x".to_string()),
             explicit_base: None,
+            branch_name: None,
         };
         let tags = make_proposal_metadata_tags(&metadata);
 
@@ -1442,6 +1425,41 @@ mod tests {
         );
         assert!(tags.iter().all(|tag| tag.kind() != "s"));
         Ok(())
+    }
+
+    #[test]
+    fn branch_name_tag_value_strips_ref_and_pr_prefixes() {
+        assert_eq!(
+            branch_name_tag_value("refs/heads/pr/detached").as_deref(),
+            Some("detached")
+        );
+        assert_eq!(
+            branch_name_tag_value("pr/feature").as_deref(),
+            Some("feature")
+        );
+        assert_eq!(branch_name_tag_value("work").as_deref(), Some("work"));
+    }
+
+    #[test]
+    fn branch_name_tag_value_skips_default_branches() {
+        for name in [
+            "main",
+            "master",
+            "origin/main",
+            "origin/master",
+            "refs/heads/main",
+        ] {
+            assert_eq!(branch_name_tag_value(name), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn branch_name_tag_value_keeps_at_most_60_characters() {
+        let long = format!("pr/{}", "a".repeat(80));
+        assert_eq!(
+            branch_name_tag_value(&long).map(|name| name.len()),
+            Some(60)
+        );
     }
 
     mod get_commit_id_from_patch {
