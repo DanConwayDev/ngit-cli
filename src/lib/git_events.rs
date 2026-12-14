@@ -1052,6 +1052,16 @@ fn get_event_parent_id(event: &nostr::prelude::Event) -> Result<String> {
         .clone())
 }
 
+/// Whether the event's `branch-name` tag was written for `branch_name`, such
+/// as `pr/fix_typo`. The tag keeps characters such as `_` and `.`, which the
+/// cover letter's branch name replaces with `-`, and is cut to 60 characters.
+fn branch_name_tag_matches(event: &Event, branch_name: &str) -> bool {
+    let Some(name) = branch_name.strip_prefix("pr/") else {
+        return false;
+    };
+    tag_value(event, "branch-name").is_ok_and(|tag| tag.chars().eq(name.chars().take(60)))
+}
+
 pub fn is_event_proposal_root_for_branch(
     e: &Event,
     branch_name_or_refstr: &str,
@@ -1060,7 +1070,8 @@ pub fn is_event_proposal_root_for_branch(
     let branch_name = branch_name_or_refstr.replace("refs/heads/", "");
     Ok(event_to_cover_letter(e).is_ok_and(|cl| {
         (logged_in_user.is_some_and(|public_key| e.pubkey.eq(public_key))
-            && branch_name.eq(&format!("pr/{}", cl.branch_name_without_id_or_prefix)))
+            && (branch_name.eq(&format!("pr/{}", cl.branch_name_without_id_or_prefix))
+                || branch_name_tag_matches(e, &branch_name)))
             || cl
                 .get_branch_name_with_pr_prefix_and_shorthand_id()
                 .is_ok_and(|s| s.eq(&branch_name))
@@ -2080,6 +2091,84 @@ mod tests {
             let (name, value) = tag_name_and_value(&tag);
             assert_eq!(name, "e", "non-Quote ref_type must still emit an `e` tag");
             assert_eq!(value, EVENT_ID_HEX);
+            Ok(())
+        }
+    }
+
+    mod is_event_proposal_root_for_branch {
+        use super::*;
+
+        fn make_pr(
+            keys: &nostr::prelude::Keys,
+            branch_name: &str,
+        ) -> Result<nostr::prelude::Event> {
+            Ok(
+                nostr::event::EventBuilder::new(KIND_PULL_REQUEST, "PR description")
+                    .tags([Tag::from(Nip34Tag::BranchName(branch_name.to_string()))])
+                    .finalize(keys)?,
+            )
+        }
+
+        #[test]
+        fn author_branch_with_underscore_matches_its_pr() -> Result<()> {
+            let keys = nostr::prelude::Keys::generate();
+            let pr = make_pr(&keys, "fix_typo")?;
+            assert!(is_event_proposal_root_for_branch(
+                &pr,
+                "refs/heads/pr/fix_typo",
+                Some(&keys.public_key())
+            )?);
+            Ok(())
+        }
+
+        #[test]
+        fn author_branch_with_dot_matches_its_pr() -> Result<()> {
+            let keys = nostr::prelude::Keys::generate();
+            let pr = make_pr(&keys, "v1.2-fix")?;
+            assert!(is_event_proposal_root_for_branch(
+                &pr,
+                "refs/heads/pr/v1.2-fix",
+                Some(&keys.public_key())
+            )?);
+            Ok(())
+        }
+
+        #[test]
+        fn author_branch_longer_than_the_tag_matches_its_pr() -> Result<()> {
+            let keys = nostr::prelude::Keys::generate();
+            let long_name = "long-name-".repeat(7);
+            let stored_name: String = long_name.chars().take(60).collect();
+            let pr = make_pr(&keys, &stored_name)?;
+            assert!(is_event_proposal_root_for_branch(
+                &pr,
+                &format!("refs/heads/pr/{long_name}"),
+                Some(&keys.public_key())
+            )?);
+            Ok(())
+        }
+
+        #[test]
+        fn converted_branch_name_still_matches() -> Result<()> {
+            let keys = nostr::prelude::Keys::generate();
+            let pr = make_pr(&keys, "fix_typo")?;
+            assert!(is_event_proposal_root_for_branch(
+                &pr,
+                "pr/fix-typo",
+                Some(&keys.public_key())
+            )?);
+            Ok(())
+        }
+
+        #[test]
+        fn exact_branch_name_does_not_match_for_another_user() -> Result<()> {
+            let keys = nostr::prelude::Keys::generate();
+            let other = nostr::prelude::Keys::generate();
+            let pr = make_pr(&keys, "fix_typo")?;
+            assert!(!is_event_proposal_root_for_branch(
+                &pr,
+                "pr/fix_typo",
+                Some(&other.public_key())
+            )?);
             Ok(())
         }
     }

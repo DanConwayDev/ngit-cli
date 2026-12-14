@@ -70,6 +70,11 @@
 //!   (not a `Kind::GitPatch` and not a `KIND_PULL_REQUEST_UPDATE`) and that a
 //!   fresh clone advertises the single `pr/<branch>(<original_root_8>)` ref
 //!   resolving to the new commit OID.
+//! - [`special_branch_names`] — contributor force pushes `pr/` branches whose
+//!   names contain `_` or `.`, or are longer than the 60-character
+//!   `branch-name` tag. Asserts that each force push publishes a
+//!   KIND_PULL_REQUEST_UPDATE for the existing PR, not a second
+//!   KIND_PULL_REQUEST.
 //!
 //! When adding a new scenario file, declare it as another `mod` below
 //! and follow the same fixture / case shape so failures stay
@@ -90,3 +95,4 @@ mod patch_update_force;
 mod patch_update_force_to_pr;
 mod patch_update_to_pr;
 mod rebase_update;
+mod special_branch_names;
