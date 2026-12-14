@@ -35,6 +35,11 @@
 //!   `subject` tag and `content` field of the PR event carry the override
 //!   values and that `\n` (backslash + 'n') sequences in the description are
 //!   decoded into real newline characters by `decode_push_option_escapes`.
+//! - [`not_checked_out`] — contributor pushes `pr/` branches that are not
+//!   checked out: once from a detached `HEAD` (as in a `jj` repository) and
+//!   once with another branch checked out. Asserts that each PR takes its
+//!   `branch-name` from the pushed ref and that a later force push publishes a
+//!   KIND_PULL_REQUEST_UPDATE for it, not a second KIND_PULL_REQUEST.
 //! - [`patch_kind_when_no_grasp`] — contributor pushes a `pr/feature` branch
 //!   against a repo whose kind-30617 announcement has **no** GRASP server.
 //!   Asserts the complementary code path: `Kind::GitPatch` events are produced
@@ -78,6 +83,7 @@ mod force_update_stale_origin_main;
 mod fork_origin;
 mod new_pr;
 mod new_pr_custom_subject_desc;
+mod not_checked_out;
 mod patch_kind_when_no_grasp;
 mod patch_update;
 mod patch_update_force;

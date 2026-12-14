@@ -19,6 +19,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Private relay fetches report an authentication failure when the relay rejects
   AUTH and disconnects before ngit observes that the connection was ready.
 
+- A new PR takes its name from the pushed `pr/` branch, also when that branch
+  is not checked out: for example from a detached `HEAD`, as in a `jj`
+  repository, or while another branch is checked out. Previously the PR took
+  the name of the checked-out branch, or `HEAD`. A later force push of the same
+  `pr/` branch then opened a second PR instead of a PR update, and `ngit pr
+  merge` could compare the PR with an unrelated local branch.
+
 ## [3.3.0] - 2026-12-05
 
 Add experimental `grasp://` remotes and live CI watching, support the revised

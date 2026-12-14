@@ -346,6 +346,7 @@ pub async fn launch(
     let proposal_metadata = ngit::push::ProposalMetadata {
         target_branch: target_branch.clone(),
         explicit_base: explicit_base.as_ref().map(|base| base.commit),
+        branch_name: None,
     };
 
     let automatic_commits = if let Some(base) = &explicit_base {
@@ -628,6 +629,7 @@ pub async fn launch(
             &repo_ref,
             &root_proposal.as_ref().map(|e| e.id.to_string()),
             &mention_tags,
+            None,
             ordering_reference.as_ref(),
         )
         .await?;

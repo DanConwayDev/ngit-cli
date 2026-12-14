@@ -869,6 +869,7 @@ async fn process_proposal_refspecs(
                     .as_ref()
                     .map(|base| base.commit)
                     .or(preserved_base),
+                branch_name: Some(to.to_string()),
             };
             if proposal.pubkey == user_ref.public_key
                 || repo_ref.is_authorized_maintainer(&user_ref.public_key)
@@ -1046,6 +1047,7 @@ async fn process_proposal_refspecs(
             let proposal_metadata = ngit::push::ProposalMetadata {
                 target_branch: proposal_options.target_branch.clone(),
                 explicit_base: selected_base.as_ref().map(|base| base.commit),
+                branch_name: Some(to.to_string()),
             };
             let (ahead, default_label) = if let Some(base) = &selected_base {
                 (
@@ -1180,6 +1182,7 @@ async fn generate_patches_or_pr_event_or_pr_updates(
             repo_ref,
             &root_proposal.map(|proposal| proposal.id.to_string()),
             &[],
+            proposal_metadata.branch_name.as_deref(),
             ordering_reference,
         )
         .await
