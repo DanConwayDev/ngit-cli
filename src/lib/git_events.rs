@@ -361,9 +361,7 @@ async fn generate_patch_event_at(
             // see comment on branch names in cover letter event creation
             if let Some(branch_name) = branch_name {
                 if thread_event_id.is_none() {
-                    vec![Tag::from(Nip34Tag::BranchName(
-                        branch_name.chars().take(60).collect::<String>(),
-                    ))]
+                    vec![Tag::from(Nip34Tag::BranchName(branch_name))]
                 } else {
                     vec![]
                 }
@@ -718,20 +716,14 @@ fn make_proposal_metadata_tags(metadata: &crate::push::ProposalMetadata) -> Vec<
 }
 
 /// The `branch-name` tag value for a branch or ref name: without
-/// `refs/heads/` and `pr/`, at most 60 characters. `None` for default branch
-/// names.
+/// `refs/heads/` and `pr/`. Keep the full name for push lookup. `None` for
+/// default branch names.
 fn branch_name_tag_value(name: &str) -> Option<String> {
     let name = name.strip_prefix("refs/heads/").unwrap_or(name);
     if ["main", "master", "origin/main", "origin/master"].contains(&name) {
         return None;
     }
-    Some(
-        name.strip_prefix("pr/")
-            .unwrap_or(name)
-            .chars()
-            .take(60)
-            .collect(),
-    )
+    Some(name.strip_prefix("pr/").unwrap_or(name).to_owned())
 }
 
 /// The `branch-name` tag value for proposal events. It comes from
@@ -1054,12 +1046,12 @@ fn get_event_parent_id(event: &nostr::prelude::Event) -> Result<String> {
 
 /// Whether the event's `branch-name` tag was written for `branch_name`, such
 /// as `pr/fix_typo`. The tag keeps characters such as `_` and `.`, which the
-/// cover letter's branch name replaces with `-`, and is cut to 60 characters.
+/// cover letter's branch name replaces with `-`.
 fn branch_name_tag_matches(event: &Event, branch_name: &str) -> bool {
     let Some(name) = branch_name.strip_prefix("pr/") else {
         return false;
     };
-    tag_value(event, "branch-name").is_ok_and(|tag| tag.chars().eq(name.chars().take(60)))
+    tag_value(event, "branch-name").is_ok_and(|tag| tag == name)
 }
 
 pub fn is_event_proposal_root_for_branch(
@@ -1067,14 +1059,16 @@ pub fn is_event_proposal_root_for_branch(
     branch_name_or_refstr: &str,
     logged_in_user: Option<&PublicKey>,
 ) -> Result<bool> {
-    let branch_name = branch_name_or_refstr.replace("refs/heads/", "");
+    let branch_name = branch_name_or_refstr
+        .strip_prefix("refs/heads/")
+        .unwrap_or(branch_name_or_refstr);
     Ok(event_to_cover_letter(e).is_ok_and(|cl| {
         (logged_in_user.is_some_and(|public_key| e.pubkey.eq(public_key))
             && (branch_name.eq(&format!("pr/{}", cl.branch_name_without_id_or_prefix))
-                || branch_name_tag_matches(e, &branch_name)))
+                || branch_name_tag_matches(e, branch_name)))
             || cl
                 .get_branch_name_with_pr_prefix_and_shorthand_id()
-                .is_ok_and(|s| s.eq(&branch_name))
+                .is_ok_and(|s| s.eq(branch_name))
     }) && (
         // If we wanted to treat to list Pull Requests that revise a Patch we would do this:
         // Note: whilst this the the case elsewhere event_is_revision_root is used, there is more to
@@ -1465,11 +1459,11 @@ mod tests {
     }
 
     #[test]
-    fn branch_name_tag_value_keeps_at_most_60_characters() {
+    fn branch_name_tag_value_preserves_long_names() {
         let long = format!("pr/{}", "a".repeat(80));
         assert_eq!(
             branch_name_tag_value(&long).map(|name| name.len()),
-            Some(60)
+            Some(80)
         );
     }
 
@@ -2134,12 +2128,12 @@ mod tests {
         }
 
         #[test]
-        fn author_branch_longer_than_the_tag_matches_its_pr() -> Result<()> {
+        fn author_branch_longer_than_the_tag_does_not_match_a_prefix() -> Result<()> {
             let keys = nostr::prelude::Keys::generate();
             let long_name = "long-name-".repeat(7);
             let stored_name: String = long_name.chars().take(60).collect();
             let pr = make_pr(&keys, &stored_name)?;
-            assert!(is_event_proposal_root_for_branch(
+            assert!(!is_event_proposal_root_for_branch(
                 &pr,
                 &format!("refs/heads/pr/{long_name}"),
                 Some(&keys.public_key())

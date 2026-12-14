@@ -162,15 +162,22 @@ pub async fn get_open_or_draft_proposals(
     let git_repo_path = git_repo.workdir_or_git_dir();
     let proposals_and_revisions: Vec<nostr::prelude::Event> =
         get_proposals_and_revisions_from_cache(git_repo_path, repo_ref.coordinates()).await?;
-    let proposals: Vec<nostr::prelude::Event> = proposals_and_revisions
-        .iter()
-        .filter(|e|
-            // If we wanted to treat to list Pull Requests that revise a Patch we would do this:
-            // e.kind.eq(&KIND_PULL_REQUEST) ||
-            !event_is_revision_root(e))
-        .cloned()
-        .collect();
+    let mut proposals =
+        load_open_proposal_histories(git_repo, repo_ref, &proposals_and_revisions, |_| true)
+            .await?;
+    proposals.retain(|_, (_, chain, _)| !chain.is_empty());
+    Ok(proposals)
+}
 
+/// Load histories only for the requested open or draft roots. Keep revision
+/// roots for status resolution and empty patch chains for grasp:// push errors.
+pub async fn load_open_proposal_histories(
+    git_repo: &Repo,
+    repo_ref: &RepoRef,
+    proposals_and_revisions: &[Event],
+    include: impl Fn(&Event) -> bool,
+) -> Result<crate::proposal_base::Proposals> {
+    let git_repo_path = git_repo.workdir_or_git_dir();
     let statuses: Vec<nostr::prelude::Event> = {
         let mut statuses = get_events_from_local_cache(
             git_repo_path,
@@ -187,11 +194,14 @@ pub async fn get_open_or_draft_proposals(
     };
     let mut open_or_draft_proposals = HashMap::new();
 
-    for proposal in &proposals {
+    for proposal in proposals_and_revisions
+        .iter()
+        .filter(|e| !event_is_revision_root(e) && include(e))
+    {
         // Pass the unfiltered list (including PR revision-roots) so `get_status`
         // can recover the open/draft status of a patch that was closed because
         // it was upgraded to a PR (the PR revision-root carries the live status).
-        let status = get_status(proposal, repo_ref, &statuses, &proposals_and_revisions);
+        let status = get_status(proposal, repo_ref, &statuses, proposals_and_revisions);
         if ![Kind::GitStatusOpen, Kind::GitStatusDraft].contains(&status) {
             continue;
         }
@@ -208,9 +218,7 @@ pub async fn get_open_or_draft_proposals(
         else {
             continue;
         };
-        if !chain.is_empty() {
-            open_or_draft_proposals.insert(proposal.id, (proposal.clone(), chain, upgrade));
-        }
+        open_or_draft_proposals.insert(proposal.id, (proposal.clone(), chain, upgrade));
     }
     Ok(open_or_draft_proposals)
 }

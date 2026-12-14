@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- PR pushes keep the full branch name and refuse ambiguous updates, even
+  with `--force`. A display alias, a possibly truncated 60-character tag,
+  duplicate names or a closed or applied PR in the cache can block an
+  update. Pushing two refs to the same PR in one batch is rejected. Use
+  `ngit send --in-reply-to <PR-ID>` for a specific open PR.
+
 - A force push of your own `pr/` branch updates its PR also when the branch
   name contains characters such as `_` or `.`, or is longer than 60
   characters. Previously ngit compared the pushed branch only with a name in

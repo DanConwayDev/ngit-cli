@@ -15,6 +15,17 @@ Open or update a PR with git:
     # update the PR after amending or rebasing
     git push --force origin pr/my-feature
 
+  - For updates, push the original pr/ name. A displayed name may replace
+    punctuation with hyphens or stop at 60 characters. If the name matches
+    several PRs, only a display alias, or a possibly truncated 60-character
+    tag, even --force refuses the update. Inspect the PR and use its ID
+    from the branch containing your changes. This example sends two commits.
+      ngit pr view <PR-ID> --json
+      ngit send HEAD~2 --in-reply-to <PR-ID> --json
+    Use a distinct branch name for a new PR. A closed or applied PR blocks
+    reuse of its name. Push only one ref per PR in a batch. These checks
+    use cached proposals and cannot detect PRs missing from the cache.
+
   - Do not use $'...\n...' for push options, and do not pre-escape a
     Markdown file into `-o description=`; open the PR with `ngit send`.
   - To push as another stored identity, use

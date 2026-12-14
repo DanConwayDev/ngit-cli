@@ -3,17 +3,9 @@
 //!
 //! ## What this test covers
 //!
-//! On push, ngit finds the existing PR by comparing the pushed branch with a
-//! name derived from the PR's `branch-name` tag. That name replaces `_`, `.`
-//! and other characters with `-`, and the tag is cut to 60 characters. Before
-//! the fix, a force push of such a branch found no PR and opened a second
-//! KIND_PULL_REQUEST instead of a KIND_PULL_REQUEST_UPDATE.
-//!
-//! Three cases share one harness. Each branch is checked out:
-//!
-//! - **underscore** — `pr/fix_typo`.
-//! - **dot** — `pr/v1.2-fix`.
-//! - **long** — `pr/` followed by 70 characters.
+//! An underscore, a dot and two long names with the same first 60 characters
+//! must each round-trip through a push and force push. A normalized alias
+//! and a closed PR must not accept accidental updates.
 //!
 //! ## Arrangement
 //!
@@ -39,7 +31,7 @@ use tokio::sync::OnceCell;
 /// scenarios to avoid cross-test relay pollution on the shared vanilla relay.
 const IDENTIFIER: &str = "git-push-pr-special-branch-names";
 
-/// A branch name of 70 characters, longer than the 60-character tag.
+/// A branch name of 70 characters, longer than the advertised name.
 fn long_branch_name() -> String {
     "long-name-".repeat(7)
 }
@@ -50,7 +42,7 @@ struct CaseTips {
     amended_tip: String,
 }
 
-/// Everything observable after the three cases, shared read-only across the
+/// Everything observable after the four cases, shared read-only across the
 /// `#[rstest]` cases via [`SNAPSHOT`].
 struct Snapshot {
     /// All KIND_PULL_REQUEST events by the contributor on the GRASP server.
@@ -61,6 +53,7 @@ struct Snapshot {
     underscore: CaseTips,
     dot: CaseTips,
     long: CaseTips,
+    overlapping: CaseTips,
 }
 
 /// The events whose `c` tag is `tip`.
@@ -179,10 +172,19 @@ async fn capture_snapshot() -> Result<Snapshot> {
         .context("contributor nostr.nsec is not a valid key")?
         .public_key();
 
-    // --- 3. The three cases --------------------------------------------------
+    // --- 3. The four cases --------------------------------------------------
     let underscore = push_then_amend_and_force_push(&contributor, "fix_typo").await?;
     let dot = push_then_amend_and_force_push(&contributor, "v1.2-fix").await?;
     let long = push_then_amend_and_force_push(&contributor, &long_branch_name()).await?;
+
+    let overlapping =
+        push_then_amend_and_force_push(&contributor, &format!("{}other", long_branch_name()))
+            .await?;
+
+    // A different branch using the advertised spelling must not overwrite fix_typo.
+    contributor
+        .nostr_push_expecting_failure(["-f", "origin", "HEAD:refs/heads/pr/fix-typo"])
+        .await?;
 
     // --- 4. Capture events from the GRASP server -----------------------------
     let prs = harness
@@ -193,6 +195,37 @@ async fn capture_snapshot() -> Result<Snapshot> {
                 .kind(KIND_PULL_REQUEST),
         )
         .await?;
+    // Two distinct refspecs can name the same root. Reject the batch before
+    // the first update reaches the server.
+    let original = events_with_tip(&prs, &underscore.first_tip);
+    anyhow::ensure!(original.len() == 1);
+    let short_id = &original[0].id.to_hex()[..8];
+    let batch = contributor
+        .nostr_push_expecting_failure([
+            "-f",
+            "origin",
+            "HEAD:refs/heads/pr/fix_typo",
+            &format!("pr/v1.2-fix:refs/heads/pr/fix-typo({short_id})"),
+        ])
+        .await?;
+    let stderr = String::from_utf8_lossy(&batch.stderr);
+    anyhow::ensure!(stderr.contains("multiple push destinations"), "{stderr}");
+
+    let dot_pr = events_with_tip(&prs, &dot.first_tip);
+    anyhow::ensure!(dot_pr.len() == 1);
+    let close = contributor
+        .ngit(["pr", "close", &dot_pr[0].id.to_hex()])
+        .output()
+        .await?;
+    anyhow::ensure!(
+        close.status.success(),
+        "{}",
+        String::from_utf8_lossy(&close.stderr)
+    );
+    contributor
+        .nostr_push_expecting_failure(["-f", "origin", "HEAD:refs/heads/pr/v1.2-fix"])
+        .await?;
+
     let updates = harness
         .grasp("repo")
         .events(
@@ -208,6 +241,7 @@ async fn capture_snapshot() -> Result<Snapshot> {
         underscore,
         dot,
         long,
+        overlapping,
     })
 }
 
@@ -253,24 +287,25 @@ async fn dot_force_push_updates_existing_pr(#[future] snapshot: Arc<Snapshot>) {
     assert_force_push_updated_first_pr(&s, &s.dot);
 }
 
-/// Assertion 3: a branch name longer than the 60-character tag.
+/// Assertion 3: a branch name longer than the advertised name.
 #[rstest]
 #[tokio::test]
 async fn long_name_force_push_updates_existing_pr(#[future] snapshot: Arc<Snapshot>) {
     let s = snapshot.await;
     assert_force_push_updated_first_pr(&s, &s.long);
+    assert_force_push_updated_first_pr(&s, &s.overlapping);
 }
 
-/// Assertion 4: the three cases produced exactly three PRs and three PR
+/// Assertion 4: the four cases produced exactly four PRs and four PR
 /// Updates.
 #[rstest]
 #[tokio::test]
-async fn three_prs_three_updates(#[future] snapshot: Arc<Snapshot>) {
+async fn four_prs_four_updates(#[future] snapshot: Arc<Snapshot>) {
     let s = snapshot.await;
-    assert_eq!(s.prs.len(), 3, "expected three KIND_PULL_REQUEST events");
+    assert_eq!(s.prs.len(), 4, "expected four KIND_PULL_REQUEST events");
     assert_eq!(
         s.updates.len(),
-        3,
-        "expected three KIND_PULL_REQUEST_UPDATE events"
+        4,
+        "expected four KIND_PULL_REQUEST_UPDATE events"
     );
 }

@@ -35,8 +35,8 @@ use ngit::{
     repo_ref, repo_state,
     signer::NgitSigner,
     utils::{
-        find_proposal_and_patches_by_branch_name, get_all_proposals, get_open_or_draft_proposals,
-        get_remote_name_by_url, get_short_git_server_name, read_line,
+        get_all_proposals, get_remote_name_by_url, get_short_git_server_name,
+        load_open_proposal_histories, read_line,
     },
 };
 use nostr::prelude::{
@@ -746,6 +746,55 @@ impl ProposalDefaultBranch<'_> {
     }
 }
 
+/// Advertised names can be lossy. A push needs a unique original name or
+/// an explicit ID-suffixed ref, even when Git allows a forced update.
+fn proposal_for_push<'a>(
+    destination: &str,
+    proposals: &'a [Event],
+    author: &PublicKey,
+) -> Result<Option<&'a Event>> {
+    let branch = destination
+        .strip_prefix("refs/heads/")
+        .unwrap_or(destination);
+    let Some(name) = branch.strip_prefix("pr/") else {
+        return Ok(None);
+    };
+    let mut found = None;
+    for root in proposals
+        .iter()
+        .filter(|root| !git_events::event_is_revision_root(root))
+    {
+        let own = root.pubkey == *author;
+        if !own && !branch.ends_with(')') {
+            continue;
+        }
+        let tag = tag_value(root, "branch-name").ok();
+        // Older clients stored only the first 60 characters. Even a branch
+        // exactly that long could be the advertised prefix of a longer one.
+        let legacy_prefix = own
+            && tag
+                .as_deref()
+                .is_some_and(|stored| stored.chars().count() == 60 && name.starts_with(stored));
+        let exact = own && tag.as_deref() == Some(name) && !legacy_prefix;
+        let cover = event_to_cover_letter(root).ok();
+        let explicit = cover.as_ref().is_some_and(|cl| {
+            cl.get_branch_name_with_pr_prefix_and_shorthand_id()
+                .is_ok_and(|s| s == branch)
+        });
+        let advertised = own && cover.is_some_and(|cl| cl.branch_name_without_id_or_prefix == name);
+        if !(exact || explicit || advertised || legacy_prefix) {
+            continue;
+        }
+        if found.is_some() || !(exact || explicit) {
+            bail!(
+                "cannot safely match '{branch}' to a unique proposal in the repository cache. Use a distinct branch name for a new PR or run ngit send --in-reply-to <PR-ID> to update a specific PR."
+            );
+        }
+        found = Some(root);
+    }
+    Ok(found)
+}
+
 #[allow(clippy::too_many_lines)]
 #[allow(clippy::too_many_arguments)]
 async fn process_proposal_refspecs(
@@ -782,27 +831,53 @@ async fn process_proposal_refspecs(
         .await
         .context("failed to fetch destination default branch for proposal base calculation")?;
     }
-    let all_proposals = get_all_proposals(git_repo, repo_ref).await?;
+    // Check the whole batch before reconstructing any histories. An unreadable
+    // history must not hide a second root with the same name.
+    let current_user = user_ref.public_key;
+    let cached = client::get_proposals_and_revisions_from_cache(
+        git_repo.workdir_or_git_dir(),
+        repo_ref.coordinates(),
+    )
+    .await?;
+    let mut targets = Vec::new();
+    let mut selected = HashSet::new();
+    let mut authors = HashSet::new();
+    for refspec in proposal_refspecs {
+        let (from, to) = refspec_to_from_to(refspec)?;
+        let root = proposal_for_push(to, &cached, &current_user)?;
+        if let Some(root) = root {
+            if !selected.insert(root.id) {
+                bail!(
+                    "multiple push destinations select proposal {}. Push only one ref for this PR.",
+                    root.id
+                );
+            }
+        }
+        authors.insert(root.map_or(current_user, |event| event.pubkey));
+        targets.push((refspec, from, to, root.map(|event| event.id)));
+    }
     let explicit_base = if let Some(reference) = &proposal_options.base {
+        let all_proposals = get_all_proposals(git_repo, repo_ref).await?;
         Some(resolve_explicit_base(git_repo, repo_ref, reference, &all_proposals).await?)
     } else {
         None
     };
-    let open_proposals = if explicit_base.is_none() {
-        get_open_or_draft_proposals(git_repo, repo_ref).await?
-    } else {
-        HashMap::new()
-    };
-    let current_user = user_ref.public_key;
+    // Stack inference considers only proposals by the author of each target.
+    let open_proposals = load_open_proposal_histories(git_repo, repo_ref, &cached, |root| {
+        if explicit_base.is_some() {
+            selected.contains(&root.id)
+        } else {
+            authors.contains(&root.pubkey)
+        }
+    })
+    .await?;
 
-    for refspec in proposal_refspecs {
-        let (from, to) = refspec_to_from_to(refspec).unwrap();
+    for (refspec, from, to, target) in targets {
         let tip_of_pushed_branch = git_repo.get_commit_or_tip_of_reference(from)?;
-
-        // this failed to find existing PR from user
-        if let Some((_, (proposal, patches, pr_upgrade_root))) =
-            find_proposal_and_patches_by_branch_name(to, &all_proposals, Some(&current_user))
-        {
+        if let Some(id) = target {
+            let (proposal, patches, pr_upgrade_root) = open_proposals.get(&id).with_context(|| format!(
+                "cannot update '{to}': proposal {id} is closed, applied or missing usable history in the repository cache. Check ngit pr view {id} or push a distinct branch name."
+            ))?;
             // After a patch→PR upgrade, pr_upgrade_root is the KIND_PULL_REQUEST
             // event that should be referenced as the root of any subsequent PR
             // updates (its E tag).  For normal PRs (proposal is already PR kind)
@@ -2862,6 +2937,49 @@ mod tests {
     use nostr::nips::nip19::Nip19Event;
 
     use super::*;
+
+    #[test]
+    fn push_requires_an_unambiguous_branch_or_explicit_id() -> Result<()> {
+        use nostr::prelude::{Keys, event::FinalizeEvent};
+
+        let keys = Keys::generate();
+        let author = keys.public_key();
+        let pr = |name: &str, title: &str| {
+            EventBuilder::new(KIND_PULL_REQUEST, title)
+                .tags([Tag::from(Nip34Tag::BranchName(name.to_owned()))])
+                .finalize(&keys)
+        };
+        let a = pr("fix_typo", "first")?;
+        let revision = EventBuilder::new(KIND_PULL_REQUEST, "upgraded patch")
+            .tags([
+                Tag::event(a.id),
+                Tag::from(Nip34Tag::BranchName("fix_typo".into())),
+            ])
+            .finalize(&keys)?;
+        assert_eq!(
+            proposal_for_push("pr/fix_typo", &[a.clone(), revision], &author)?,
+            Some(&a)
+        );
+        let b = pr("fix-typo", "second")?;
+        let c = pr("fix_typo", "third")?;
+        for roots in [[a.clone(), b.clone()], [b.clone(), a.clone()]] {
+            assert!(proposal_for_push("pr/fix-typo", &roots, &author).is_err());
+            assert_eq!(proposal_for_push("pr/fix_typo", &roots, &author)?, Some(&a));
+        }
+        assert!(proposal_for_push("pr/fix_typo", &[a.clone(), c.clone()], &author).is_err());
+        let suffixed =
+            event_to_cover_letter(&a)?.get_branch_name_with_pr_prefix_and_shorthand_id()?;
+        assert_eq!(
+            proposal_for_push(&suffixed, &[a.clone(), b, c], &author)?,
+            Some(&a)
+        );
+        let prefix = "é".repeat(60);
+        let old = pr(&prefix, "possibly truncated")?;
+        for branch in [format!("pr/{prefix}"), format!("pr/{prefix}-other")] {
+            assert!(proposal_for_push(&branch, std::slice::from_ref(&old), &author).is_err());
+        }
+        Ok(())
+    }
 
     mod proposal_default {
         use super::*;
