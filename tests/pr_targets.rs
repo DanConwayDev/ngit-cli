@@ -62,6 +62,105 @@ async fn send_and_git_push_accept_an_explicit_default_target() -> Result<()> {
 }
 
 #[tokio::test]
+async fn updates_recompute_the_merge_base_after_merging_the_target() -> Result<()> {
+    let harness = Harness::builder(
+        env!("CARGO_BIN_EXE_ngit"),
+        env!("CARGO_BIN_EXE_git-remote-nostr"),
+    )
+    .with_relay("default")
+    .with_grasp_server("repo")
+    .build()
+    .await?;
+    let (publisher, published) = harness.publish_repo(PublishRepoOpts::default()).await?;
+    let contributor = harness
+        .clone_published_repo(
+            &published,
+            CloneLogin::AsContributor {
+                display_name: "target sync contributor".into(),
+            },
+        )
+        .await?;
+    let fork_point = contributor.rev_parse("origin/main").await?;
+    let branches = [("pr/sync-send", true), ("pr/sync-push", false)];
+    let mut roots = Vec::new();
+    for (branch, use_send) in branches {
+        contributor
+            .git_ok(["checkout", "-b", branch, "origin/main"], "create proposal")
+            .await?;
+        commit_file(
+            &contributor,
+            &format!("{}.md", branch.trim_start_matches("pr/")),
+            branch,
+            "proposal change",
+        )
+        .await?;
+        if use_send {
+            ngit_ok(&contributor, &["send", "--defaults", "--force-pr"]).await?;
+        } else {
+            contributor.nostr_push(["origin", branch]).await?;
+        }
+        let proposal = find_pr(&harness, branch.trim_start_matches("pr/")).await?;
+        assert_eq!(
+            tag_value(&proposal, "merge-base").as_deref(),
+            Some(fork_point.as_str())
+        );
+        roots.push(proposal);
+    }
+
+    commit_file(&publisher, "on-main.md", "main\n", "advance main").await?;
+    publisher.nostr_push(["-u", "origin", "main"]).await?;
+    let advanced_target = publisher.rev_parse("HEAD").await?;
+    contributor
+        .git_ok(["fetch", "origin"], "fetch advanced target")
+        .await?;
+    assert_ne!(advanced_target, fork_point);
+
+    for ((branch, use_send), root) in branches.into_iter().zip(&roots) {
+        contributor
+            .git_ok(["checkout", branch], "check out proposal")
+            .await?;
+        contributor
+            .git_ok(
+                [
+                    "merge",
+                    "--no-ff",
+                    "--no-gpg-sign",
+                    "-m",
+                    "merge target",
+                    "origin/main",
+                ],
+                "merge the advanced target into the proposal",
+            )
+            .await?;
+        let synced_tip = contributor.rev_parse("HEAD").await?;
+        if use_send {
+            ngit_ok(
+                &contributor,
+                &[
+                    "send",
+                    "--defaults",
+                    "--force-pr",
+                    "--in-reply-to",
+                    &root.id.to_hex(),
+                ],
+            )
+            .await?;
+        } else {
+            contributor.nostr_push(["origin", branch]).await?;
+        }
+        // The update is a fast-forward of the previous tip, but the target
+        // now contains the old fork point, so it is no longer the most recent
+        // common ancestor.
+        let update = find_pr_update_at(&harness, &synced_tip).await?;
+        assert_eq!(
+            tag_value(&update, "merge-base").as_deref(),
+            Some(advanced_target.as_str())
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn send_and_git_push_target_a_non_default_branch() -> Result<()> {
     let harness = Harness::builder(
         env!("CARGO_BIN_EXE_ngit"),

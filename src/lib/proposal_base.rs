@@ -143,6 +143,9 @@ pub fn resolve_target_branch_tip_with_known_tip(
 /// A rewritten proposal must recompute its fork point (or supply `--base`), but
 /// a fast-forward update must not silently collapse an explicit stack base back
 /// to the repository default.
+///
+/// The result selects the proposal's commits. Pass it through
+/// [`merge_base_to_publish`] before recording it in an event.
 pub fn merge_base_for_fast_forward_update(
     git_repo: &Repo,
     latest: &Event,
@@ -164,6 +167,37 @@ pub fn merge_base_for_fast_forward_update(
     } else {
         Ok(None)
     }
+}
+
+/// The `merge-base` to record for a fast-forward update that preserved
+/// `preserved` from the previous event.
+///
+/// A base that is still outside the target branch, such as an unlanded stack
+/// parent, is recorded unchanged. A base the target already contains is an
+/// ordinary fork point: merging the target into the proposal moves the most
+/// recent common ancestor forward, so the current common ancestor with the
+/// most advanced target tip is recorded instead of the stale value.
+pub fn merge_base_to_publish(
+    git_repo: &Repo,
+    preserved: Sha1Hash,
+    tip: &Sha1Hash,
+    target_tips: &[Sha1Hash],
+) -> Result<Sha1Hash> {
+    if !target_contains(git_repo, target_tips, &preserved)? {
+        return Ok(preserved);
+    }
+    // Among the common ancestors with each target tip, choose the one that
+    // excludes the most commits, as for a new proposal.
+    let mut best = preserved;
+    for target in target_tips {
+        let Ok(base) = git_repo.get_merge_base(tip, target) else {
+            continue;
+        };
+        if base != best && git_repo.ancestor_of(&base, &best)? {
+            best = base;
+        }
+    }
+    Ok(best)
 }
 
 fn proposal_merge_base(latest: &Event) -> Result<Option<Sha1Hash>> {
@@ -697,6 +731,41 @@ mod tests {
             merge_base_for_fast_forward_update(&git_repo, &latest, &oid_to_sha1(&rewritten_tip))?,
             None
         );
+        Ok(())
+    }
+
+    #[test]
+    fn published_merge_base_keeps_stack_bases_and_refreshes_target_fork_points() -> Result<()> {
+        let fixture = GitTestRepo::default();
+        let fork_point = oid_to_sha1(&fixture.populate()?);
+        fixture.create_branch("pr/parent")?;
+        fixture.checkout("pr/parent")?;
+        fs::write(fixture.dir.join("parent"), "parent")?;
+        let parent_tip = oid_to_sha1(&fixture.stage_and_commit("parent change")?);
+        fixture.create_branch("pr/feature")?;
+        fixture.checkout("pr/feature")?;
+        fs::write(fixture.dir.join("feature"), "feature")?;
+        let tip = oid_to_sha1(&fixture.stage_and_commit("feature change")?);
+        let git_repo = Repo::from_path(&fixture.dir)?;
+
+        // An unlanded stack parent is recorded unchanged.
+        assert_eq!(
+            merge_base_to_publish(&git_repo, parent_tip, &tip, &[fork_point])?,
+            parent_tip
+        );
+        // A fork point that is still the most recent common ancestor stays.
+        assert_eq!(
+            merge_base_to_publish(&git_repo, fork_point, &tip, &[fork_point])?,
+            fork_point
+        );
+        // Once the proposal contains a more advanced target tip, that tip
+        // replaces the fork point, whichever target tip is listed first.
+        for target_tips in [[fork_point, parent_tip], [parent_tip, fork_point]] {
+            assert_eq!(
+                merge_base_to_publish(&git_repo, fork_point, &tip, &target_tips)?,
+                parent_tip
+            );
+        }
         Ok(())
     }
 

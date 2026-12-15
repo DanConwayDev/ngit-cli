@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A PR update published after merging the target branch into the PR
+  records the new most recent common ancestor in its `merge-base` tag.
+  Previously a fast-forward update repeated the original fork point, so
+  clients such as gitworkshop.dev reported that the recorded merge base
+  differed from Git. A base that is not yet in the target branch, such as
+  the tip of a parent PR in a stack, is still kept.
+
 - PR pushes keep the full branch name and refuse ambiguous updates, even
   with `--force`. A display alias, a possibly truncated 60-character tag,
   duplicate names or a closed or applied PR in the cache can block an

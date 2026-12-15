@@ -13,7 +13,8 @@ use ngit::{
     },
     proposal_base::{
         ExplicitBase, ProposalBaseInference, commits_after_base, infer_proposal_base,
-        merge_base_for_fast_forward_update, resolve_explicit_base, resolve_target_branch_tip,
+        merge_base_for_fast_forward_update, merge_base_to_publish, resolve_explicit_base,
+        resolve_target_branch_tip,
     },
     push::select_servers_push_refs_and_generate_pr_or_pr_update_event_with_receipts,
     repo_lookup::RepositoryLookup,
@@ -341,11 +342,23 @@ pub async fn launch(
         } else {
             None
         };
+    // The preserved base still selects the commits below. Only the recorded
+    // `merge-base` follows a target that was merged into the proposal.
+    let published_base = match (&selected_base, &preserved_base) {
+        (Some(base), _) => Some(base.commit),
+        (None, Some(base)) => Some(merge_base_to_publish(
+            &git_repo,
+            base.commit,
+            &head,
+            &target_tips,
+        )?),
+        (None, None) => None,
+    };
     let explicit_base = selected_base.or(preserved_base);
 
     let proposal_metadata = ngit::push::ProposalMetadata {
         target_branch: target_branch.clone(),
-        explicit_base: explicit_base.as_ref().map(|base| base.commit),
+        explicit_base: published_base,
         branch_name: None,
     };
 

@@ -26,7 +26,8 @@ use ngit::{
     output_mode::write_progress_line,
     proposal_base::{
         ProposalBaseInference, commits_after_base, infer_proposal_base,
-        merge_base_for_fast_forward_update, resolve_explicit_base, resolve_target_branch_tip,
+        merge_base_for_fast_forward_update, merge_base_to_publish, resolve_explicit_base,
+        resolve_target_branch_tip,
     },
     push::{
         ProposalPushResult,
@@ -932,6 +933,10 @@ async fn process_proposal_refspecs(
                         .context("existing proposal has no tip event")?,
                     &tip_of_pushed_branch,
                 )?
+                .map(|base| {
+                    merge_base_to_publish(git_repo, base, &tip_of_pushed_branch, &target_tips)
+                })
+                .transpose()?
             } else {
                 None
             };
