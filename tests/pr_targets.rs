@@ -62,6 +62,311 @@ async fn send_and_git_push_accept_an_explicit_default_target() -> Result<()> {
 }
 
 #[tokio::test]
+async fn send_update_from_local_main_keeps_unpublished_changes_in_the_pr() -> Result<()> {
+    let harness = Harness::builder(
+        env!("CARGO_BIN_EXE_ngit"),
+        env!("CARGO_BIN_EXE_git-remote-nostr"),
+    )
+    .with_relay("default")
+    .with_grasp_server("repo")
+    .build()
+    .await?;
+    let (_publisher, published) = harness.publish_repo(PublishRepoOpts::default()).await?;
+    let contributor = harness
+        .clone_published_repo(
+            &published,
+            CloneLogin::AsContributor {
+                display_name: "local main contributor".into(),
+            },
+        )
+        .await?;
+    let target = contributor.rev_parse("origin/main").await?;
+    commit_file(&contributor, "first.md", "first", "first change").await?;
+    ngit_ok(&contributor, &["send", "--defaults", "--force-pr"]).await?;
+    let root = harness
+        .grasp("repo")
+        .events(Filter::new().kind(KIND_PULL_REQUEST))
+        .await?
+        .into_iter()
+        .next()
+        .context("missing PR from main")?;
+    assert_eq!(
+        tag_value(&root, "merge-base").as_deref(),
+        Some(target.as_str())
+    );
+
+    commit_file(&contributor, "second.md", "second", "extend proposal").await?;
+    ngit_ok(
+        &contributor,
+        &["send", "--defaults", "--in-reply-to", &root.id.to_hex()],
+    )
+    .await?;
+    let tip = contributor.rev_parse("main").await?;
+    assert_ne!(tip, target);
+    let update = find_pr_update_at(&harness, &tip).await?;
+    assert_eq!(
+        tag_value(&update, "merge-base").as_deref(),
+        Some(target.as_str())
+    );
+    Ok(())
+}
+
+#[rstest::rstest]
+#[case::maintainer_with_local_merge(CloneLogin::AsMaintainer, false)]
+#[case::contributor_with_explicit_target(CloneLogin::AsContributor {
+    display_name: "explicit target contributor".into(),
+}, true)]
+#[tokio::test]
+async fn push_update_ignores_unpublished_target_history(
+    #[case] login: CloneLogin,
+    #[case] explicit_target: bool,
+) -> Result<()> {
+    let harness = Harness::builder(
+        env!("CARGO_BIN_EXE_ngit"),
+        env!("CARGO_BIN_EXE_git-remote-nostr"),
+    )
+    .with_relay("default")
+    .with_grasp_server("repo")
+    .build()
+    .await?;
+    let (_publisher, published) = harness.publish_repo(PublishRepoOpts::default()).await?;
+    let repo = harness.clone_published_repo(&published, login).await?;
+    let target = repo.rev_parse("origin/main").await?;
+    let branch = "pr/local-target";
+    repo.git_ok(["checkout", "-b", branch], "start proposal")
+        .await?;
+    commit_file(&repo, "first.md", "first", "first change").await?;
+    if explicit_target {
+        repo.nostr_push(["origin", branch, "-o", "target-branch=main"])
+            .await?;
+        commit_file(&repo, "second.md", "second", "extend proposal").await?;
+        // Local main contains the entire proposal.
+        repo.git_ok(["branch", "-f", "main", "HEAD"], "advance local main")
+            .await?;
+    } else {
+        repo.nostr_push(["origin", branch]).await?;
+        // A maintainer tested the original PR locally before extending it.
+        repo.git_ok(["checkout", "main"], "check out main").await?;
+        repo.git_ok(
+            [
+                "merge",
+                "--no-ff",
+                "--no-gpg-sign",
+                "-m",
+                "trial merge",
+                branch,
+            ],
+            "merge proposal locally",
+        )
+        .await?;
+        repo.git_ok(["checkout", branch], "resume proposal").await?;
+        commit_file(&repo, "second.md", "second", "extend proposal").await?;
+    }
+    let tip = repo.rev_parse("HEAD").await?;
+    repo.nostr_push(["origin", branch]).await?;
+    assert_eq!(repo.rev_parse("origin/main").await?, target);
+    let update = find_pr_update_at(&harness, &tip).await?;
+    assert_eq!(
+        tag_value(&update, "merge-base").as_deref(),
+        Some(target.as_str())
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn push_update_uses_explicit_target_published_in_same_batch() -> Result<()> {
+    let harness = Harness::builder(
+        env!("CARGO_BIN_EXE_ngit"),
+        env!("CARGO_BIN_EXE_git-remote-nostr"),
+    )
+    .with_relay("default")
+    .with_grasp_server("repo")
+    .build()
+    .await?;
+    let (repo, _) = harness.publish_repo(PublishRepoOpts::default()).await?;
+    let branch = "pr/release-fix";
+    repo.git_ok(["checkout", "-b", "release"], "create target")
+        .await?;
+    commit_file(&repo, "release.md", "release", "start release").await?;
+    repo.nostr_push(["origin", "release"]).await?;
+    repo.git_ok(["checkout", "-b", branch], "start proposal")
+        .await?;
+    commit_file(&repo, "fix.md", "fix", "release fix").await?;
+    repo.nostr_push(["origin", branch, "-o", "target-branch=release"])
+        .await?;
+
+    repo.git_ok(["checkout", "release"], "check out target")
+        .await?;
+    commit_file(&repo, "update.md", "update", "advance target").await?;
+    let target = repo.rev_parse("HEAD").await?;
+    repo.git_ok(["checkout", branch], "resume proposal").await?;
+    repo.git_ok(
+        [
+            "merge",
+            "--no-ff",
+            "--no-gpg-sign",
+            "-m",
+            "merge target",
+            "release",
+        ],
+        "merge advanced target",
+    )
+    .await?;
+    let tip = repo.rev_parse("HEAD").await?;
+    repo.nostr_push(["origin", branch, "release"]).await?;
+    assert_eq!(repo.rev_parse("origin/release").await?, target);
+    let update = find_pr_update_at(&harness, &tip).await?;
+    assert_eq!(
+        tag_value(&update, "merge-base").as_deref(),
+        Some(target.as_str())
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn updates_recompute_the_merge_base_after_merging_the_target() -> Result<()> {
+    let harness = Harness::builder(
+        env!("CARGO_BIN_EXE_ngit"),
+        env!("CARGO_BIN_EXE_git-remote-nostr"),
+    )
+    .with_relay("default")
+    .with_grasp_server("repo")
+    .build()
+    .await?;
+    let (publisher, published) = harness.publish_repo(PublishRepoOpts::default()).await?;
+    let contributor = harness
+        .clone_published_repo(
+            &published,
+            CloneLogin::AsContributor {
+                display_name: "target sync contributor".into(),
+            },
+        )
+        .await?;
+    let fork_point = contributor.rev_parse("origin/main").await?;
+    let branches = [("pr/sync-send", true), ("pr/sync-push", false)];
+    let mut roots = Vec::new();
+    for (branch, use_send) in branches {
+        contributor
+            .git_ok(["checkout", "-b", branch, "origin/main"], "create proposal")
+            .await?;
+        commit_file(
+            &contributor,
+            &format!("{}.md", branch.trim_start_matches("pr/")),
+            branch,
+            "proposal change",
+        )
+        .await?;
+        if use_send {
+            ngit_ok(&contributor, &["send", "--defaults", "--force-pr"]).await?;
+        } else {
+            contributor.nostr_push(["origin", branch]).await?;
+        }
+        let proposal = find_pr(&harness, branch.trim_start_matches("pr/")).await?;
+        assert_eq!(
+            tag_value(&proposal, "merge-base").as_deref(),
+            Some(fork_point.as_str())
+        );
+        roots.push(proposal);
+    }
+
+    commit_file(&publisher, "on-main.md", "main\n", "advance main").await?;
+    publisher.nostr_push(["-u", "origin", "main"]).await?;
+    let advanced_target = publisher.rev_parse("HEAD").await?;
+    contributor
+        .git_ok(["fetch", "origin"], "fetch advanced target")
+        .await?;
+    assert_ne!(advanced_target, fork_point);
+
+    for ((branch, use_send), root) in branches.into_iter().zip(&roots) {
+        contributor
+            .git_ok(["checkout", branch], "check out proposal")
+            .await?;
+        if use_send {
+            commit_file(&contributor, "more.md", "more", "extend proposal").await?;
+        }
+        contributor
+            .git_ok(
+                [
+                    "merge",
+                    "--no-ff",
+                    "--no-gpg-sign",
+                    "-m",
+                    "merge target",
+                    "origin/main",
+                ],
+                "merge the advanced target into the proposal",
+            )
+            .await?;
+        let synced_tip = contributor.rev_parse("HEAD").await?;
+        if use_send {
+            // Publish only through the first parent before sending the merge.
+            // The target's new tip is not an ancestor of this partial update.
+            let before_merge = contributor.rev_parse("HEAD^1").await?;
+            ngit_ok(
+                &contributor,
+                &[
+                    "send",
+                    &format!("{fork_point}..HEAD^1"),
+                    "--defaults",
+                    "--in-reply-to",
+                    &root.id.to_hex(),
+                ],
+            )
+            .await?;
+            let partial = find_pr_update_at(&harness, &before_merge).await?;
+            assert_eq!(
+                tag_value(&partial, "merge-base").as_deref(),
+                Some(fork_point.as_str())
+            );
+
+            ngit_ok(
+                &contributor,
+                &[
+                    "send",
+                    "--defaults",
+                    "--force-pr",
+                    "--in-reply-to",
+                    &root.id.to_hex(),
+                ],
+            )
+            .await?;
+        } else {
+            contributor.nostr_push(["origin", branch]).await?;
+        }
+        // The update is a fast-forward of the previous tip, but the target
+        // now contains the old fork point, so it is no longer the most recent
+        // common ancestor.
+        let update = find_pr_update_at(&harness, &synced_tip).await?;
+        assert_eq!(
+            tag_value(&update, "merge-base").as_deref(),
+            Some(advanced_target.as_str())
+        );
+
+        // The next send reads the new base from the previous update. The
+        // original proposal commit still predates that base.
+        commit_file(
+            &contributor,
+            "follow-up.md",
+            branch,
+            "follow up after merge",
+        )
+        .await?;
+        ngit_ok(
+            &contributor,
+            &["send", "--defaults", "--in-reply-to", &root.id.to_hex()],
+        )
+        .await?;
+        let tip = contributor.rev_parse("HEAD").await?;
+        let follow_up = find_pr_update_at(&harness, &tip).await?;
+        assert_eq!(
+            tag_value(&follow_up, "merge-base").as_deref(),
+            Some(advanced_target.as_str())
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn send_and_git_push_target_a_non_default_branch() -> Result<()> {
     let harness = Harness::builder(
         env!("CARGO_BIN_EXE_ngit"),

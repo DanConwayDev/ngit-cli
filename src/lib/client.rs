@@ -3760,7 +3760,18 @@ pub async fn get_state_from_cache(
     git_repo_path: Option<&Path>,
     repo_ref: &RepoRef,
 ) -> Result<RepoState> {
-    let events = if let Some(git_repo_path) = git_repo_path {
+    get_optional_state_from_cache(git_repo_path, repo_ref)
+        .await?
+        .context("no state events")
+}
+
+/// A missing authoritative event permits callers to use tracking refs.
+/// Cache read failures and malformed state remain errors.
+pub async fn get_optional_state_from_cache(
+    git_repo_path: Option<&Path>,
+    repo_ref: &RepoRef,
+) -> Result<Option<RepoState>> {
+    let mut events = if let Some(git_repo_path) = git_repo_path {
         get_events_from_local_cache(
             git_repo_path,
             vec![get_filter_state_events(&repo_ref.coordinates(), true)],
@@ -3776,12 +3787,11 @@ pub async fn get_state_from_cache(
     // state events are only authoritative from confirmed maintainers; invited
     // maintainers' state events are ignored until they accept
     let authorized_state_authors = repo_ref.confirmed_maintainers();
-    RepoState::try_from(
-        events
-            .into_iter()
-            .filter(|event| authorized_state_authors.contains(&event.pubkey))
-            .collect::<Vec<Event>>(),
-    )
+    events.retain(|event| authorized_state_authors.contains(&event.pubkey));
+    if events.is_empty() {
+        return Ok(None);
+    }
+    RepoState::try_from(events).map(Some)
 }
 
 #[allow(clippy::too_many_lines)]
@@ -8310,6 +8320,39 @@ mod confirmed_repository_data_tests {
             .custom_created_at(Timestamp::from_secs(values.created_at))
             .finalize(keys)
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn optional_state_distinguishes_an_empty_cache_from_a_read_failure() -> Result<()> {
+        let event = EventBuilder::new(Kind::GitRepoAnnouncement, "")
+            .tags([Tag::identifier("repo")])
+            .finalize(&Keys::generate())?;
+        let repo_ref = RepoRef::try_from((event, None))?;
+        let empty = tempfile::tempdir()?;
+        git2::Repository::init(empty.path())?;
+        assert!(
+            get_optional_state_from_cache(Some(empty.path()), &repo_ref)
+                .await?
+                .is_none()
+        );
+        assert!(
+            get_state_from_cache(Some(empty.path()), &repo_ref)
+                .await
+                .is_err()
+        );
+
+        let blocked = tempfile::tempdir()?;
+        git2::Repository::init(blocked.path())?;
+        std::fs::write(
+            local_cache_path(blocked.path())?,
+            "not a database directory",
+        )?;
+        assert!(
+            get_optional_state_from_cache(Some(blocked.path()), &repo_ref)
+                .await
+                .is_err()
+        );
+        Ok(())
     }
 
     #[tokio::test]

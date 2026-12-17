@@ -143,6 +143,9 @@ pub fn resolve_target_branch_tip_with_known_tip(
 /// A rewritten proposal must recompute its fork point (or supply `--base`), but
 /// a fast-forward update must not silently collapse an explicit stack base back
 /// to the repository default.
+///
+/// The result selects the proposal's commits. Pass it through
+/// [`merge_base_to_publish`] before recording it in an event.
 pub fn merge_base_for_fast_forward_update(
     git_repo: &Repo,
     latest: &Event,
@@ -164,6 +167,27 @@ pub fn merge_base_for_fast_forward_update(
     } else {
         Ok(None)
     }
+}
+
+/// Refresh a preserved base against the destination's published or planned
+/// target. A missing target or an unlanded stack parent keeps the old base.
+pub fn merge_base_to_publish(
+    git_repo: &Repo,
+    preserved: Sha1Hash,
+    tip: &Sha1Hash,
+    published_target: Option<Sha1Hash>,
+) -> Result<Sha1Hash> {
+    let Some(target) = published_target else {
+        return Ok(preserved);
+    };
+    if target == preserved || !git_repo.ancestor_of(&target, &preserved)? {
+        return Ok(preserved);
+    }
+    let base = git_repo.get_merge_base(tip, &target)?;
+    if base != preserved && git_repo.ancestor_of(&base, &preserved)? {
+        return Ok(base);
+    }
+    Ok(preserved)
 }
 
 fn proposal_merge_base(latest: &Event) -> Result<Option<Sha1Hash>> {
@@ -696,6 +720,41 @@ mod tests {
         assert_eq!(
             merge_base_for_fast_forward_update(&git_repo, &latest, &oid_to_sha1(&rewritten_tip))?,
             None
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn published_merge_base_keeps_stack_bases_and_refreshes_target_fork_points() -> Result<()> {
+        let fixture = GitTestRepo::default();
+        let fork_point = oid_to_sha1(&fixture.populate()?);
+        fixture.create_branch("pr/parent")?;
+        fixture.checkout("pr/parent")?;
+        fs::write(fixture.dir.join("parent"), "parent")?;
+        let parent_tip = oid_to_sha1(&fixture.stage_and_commit("parent change")?);
+        fixture.create_branch("pr/feature")?;
+        fixture.checkout("pr/feature")?;
+        fs::write(fixture.dir.join("feature"), "feature")?;
+        let tip = oid_to_sha1(&fixture.stage_and_commit("feature change")?);
+        let git_repo = Repo::from_path(&fixture.dir)?;
+
+        // An unlanded stack parent is recorded unchanged.
+        assert_eq!(
+            merge_base_to_publish(&git_repo, parent_tip, &tip, Some(fork_point))?,
+            parent_tip
+        );
+        // A fork point that is still the most recent common ancestor stays.
+        assert_eq!(
+            merge_base_to_publish(&git_repo, fork_point, &tip, Some(fork_point))?,
+            fork_point
+        );
+        assert_eq!(
+            merge_base_to_publish(&git_repo, fork_point, &tip, None)?,
+            fork_point
+        );
+        assert_eq!(
+            merge_base_to_publish(&git_repo, fork_point, &tip, Some(parent_tip))?,
+            parent_tip
         );
         Ok(())
     }

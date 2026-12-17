@@ -5,18 +5,21 @@ use bitcoin_hashes::sha1::Hash as Sha1Hash;
 use console::Style;
 use ngit::{
     client::{
-        Params, get_all_proposal_patch_pr_pr_update_events_from_cache, send_events,
-        send_events_with_proposal_receipts,
+        Params, get_all_proposal_patch_pr_pr_update_events_from_cache,
+        get_optional_state_from_cache, send_events, send_events_with_proposal_receipts,
     },
     git_events::{
         EventRefType, KIND_PULL_REQUEST, generate_cover_letter_and_patch_events, tag_value,
     },
     proposal_base::{
         ExplicitBase, ProposalBaseInference, commits_after_base, infer_proposal_base,
-        merge_base_for_fast_forward_update, resolve_explicit_base, resolve_target_branch_tip,
+        merge_base_for_fast_forward_update, merge_base_to_publish, resolve_explicit_base,
+        resolve_target_branch_tip,
     },
     push::select_servers_push_refs_and_generate_pr_or_pr_update_event_with_receipts,
     repo_lookup::RepositoryLookup,
+    repo_ref::{RepoRef, ResolvedRepoCoordinate, get_nostr_remote_for_resolved_coordinate},
+    repo_state::default_branch_from_state,
     utils::{get_all_proposals, get_open_or_draft_proposals, proposal_tip_is_pr_or_pr_update},
 };
 use nostr::prelude::{ToBech32, event::Event, nip10::Nip10Tag, nip19::Nip19Event};
@@ -270,7 +273,19 @@ pub async fn launch(
         .map(|branch| resolve_target_branch_tip(&git_repo, branch))
         .transpose()?;
 
-    let head = git_repo.get_head_commit()?;
+    // A range can stop before HEAD. Use its newest commit for both stack
+    // inference and the merge base that will accompany the published tip.
+    let (proposal_tip, requested_commits) = if args.since_or_range.is_empty() {
+        (git_repo.get_head_commit()?, None)
+    } else {
+        let commits = git_repo
+            .parse_starting_commits(&args.since_or_range)
+            .context("failed to parse specified starting commit or range")?;
+        let tip = *commits.first().context(
+            "no commits selected in the specified range. Choose a range containing your changes",
+        )?;
+        (tip, Some(commits))
+    };
     let target_tips = if let Some(target_tip) = target_tip {
         vec![target_tip]
     } else {
@@ -315,7 +330,7 @@ pub async fn launch(
             canonical_root_id,
             proposal_details.and_then(|(_, events, _)| events.first()),
             proposal_author.unwrap_or(user_ref.public_key),
-            &head,
+            &proposal_tip,
             &target_tips,
         )
         .await?
@@ -331,7 +346,7 @@ pub async fn launch(
         if selected_base.is_none() && matches!(inference, ProposalBaseInference::NotFound) {
             proposal_details
                 .and_then(|(_, events, _)| events.first())
-                .map(|latest| merge_base_for_fast_forward_update(&git_repo, latest, &head))
+                .map(|latest| merge_base_for_fast_forward_update(&git_repo, latest, &proposal_tip))
                 .transpose()?
                 .flatten()
                 .map(|commit| ExplicitBase {
@@ -341,27 +356,48 @@ pub async fn launch(
         } else {
             None
         };
-    let explicit_base = selected_base.or(preserved_base);
+    // The preserved base still selects the commits below. Only the recorded
+    // `merge-base` follows a target that was merged into the proposal.
+    let published_base = match (&selected_base, &preserved_base) {
+        (Some(base), _) => Some(base.commit),
+        (None, Some(base)) => {
+            let published_target = published_target_tip(
+                &git_repo,
+                &repo_ref,
+                &selected_repo,
+                target_branch.as_deref(),
+            )
+            .await?;
+            Some(merge_base_to_publish(
+                &git_repo,
+                base.commit,
+                &proposal_tip,
+                published_target,
+            )?)
+        }
+        (None, None) => None,
+    };
+    let explicit_base = selected_base.as_ref().or(preserved_base.as_ref());
 
     let proposal_metadata = ngit::push::ProposalMetadata {
         target_branch: target_branch.clone(),
-        explicit_base: explicit_base.as_ref().map(|base| base.commit),
+        explicit_base: published_base,
         branch_name: None,
     };
 
-    let automatic_commits = if let Some(base) = &explicit_base {
-        let mut commits = commits_after_base(&git_repo, base, &head)?;
+    let automatic_commits = if let Some(base) = explicit_base {
+        let mut commits = commits_after_base(&git_repo, base, &proposal_tip)?;
         commits.reverse();
         Some(commits)
     } else if let Some(branch) = &target_branch {
-        let mut commits = git_repo.get_commits_ahead_of_branch(&head, branch)?;
+        let mut commits = git_repo.get_commits_ahead_of_branch(&proposal_tip, branch)?;
         commits.reverse();
         Some(commits)
     } else {
         None
     };
 
-    let (proposal_base_name, proposal_base_tip) = if let Some(base) = &explicit_base {
+    let (proposal_base_name, proposal_base_tip) = if let Some(base) = explicit_base {
         (base.description.clone(), base.commit)
     } else if let Some(branch) = &target_branch {
         (
@@ -379,39 +415,35 @@ pub async fn launch(
     }
 
     let mut commits: Vec<Sha1Hash> = {
-        if args.since_or_range.is_empty() {
-            if let Some(commits) = &automatic_commits {
-                commits.clone()
-            } else if cli_args.interactive {
-                let branch_name = git_repo.get_checked_out_branch_name()?;
-                let proposed_commits = if branch_name.eq(main_branch_name) {
-                    vec![main_tip]
-                } else {
-                    let (_, _, ahead, _) = identify_ahead_behind(&git_repo, &None, &None)?;
-                    ahead
-                };
-                choose_commits(&git_repo, proposed_commits)?
+        if let Some(commits) = requested_commits {
+            commits
+        } else if let Some(commits) = &automatic_commits {
+            commits.clone()
+        } else if cli_args.interactive {
+            let branch_name = git_repo.get_checked_out_branch_name()?;
+            let proposed_commits = if branch_name.eq(main_branch_name) {
+                vec![main_tip]
             } else {
-                // --defaults was validated above, so we know it's set
-                let branch_name = git_repo.get_checked_out_branch_name()?;
-                let proposed_commits = if branch_name.eq(main_branch_name) {
-                    vec![main_tip]
-                } else {
-                    let (_, _, ahead, _) = identify_ahead_behind(&git_repo, &None, &None)?;
-                    ahead
-                };
-                if proposed_commits.len() > 10 && !cli_args.force {
-                    bail!(
-                        "too many commits ({}). choose where your proposed changes start with --base <commit-or-ref> (PRs only), specify a range, or use --force to send all selected commits",
-                        proposed_commits.len()
-                    );
-                }
-                proposed_commits
-            }
+                let (_, _, ahead, _) = identify_ahead_behind(&git_repo, &None, &None)?;
+                ahead
+            };
+            choose_commits(&git_repo, proposed_commits)?
         } else {
-            git_repo
-                .parse_starting_commits(&args.since_or_range)
-                .context("failed to parse specified starting commit or range")?
+            // --defaults was validated above, so we know it's set
+            let branch_name = git_repo.get_checked_out_branch_name()?;
+            let proposed_commits = if branch_name.eq(main_branch_name) {
+                vec![main_tip]
+            } else {
+                let (_, _, ahead, _) = identify_ahead_behind(&git_repo, &None, &None)?;
+                ahead
+            };
+            if proposed_commits.len() > 10 && !cli_args.force {
+                bail!(
+                    "too many commits ({}). choose where your proposed changes start with --base <commit-or-ref> (PRs only), specify a range, or use --force to send all selected commits",
+                    proposed_commits.len()
+                );
+            }
+            proposed_commits
         }
     };
 
@@ -439,18 +471,24 @@ pub async fn launch(
         );
     }
 
-    let (first_commit_ahead, behind) = git_repo
-        .get_commits_ahead_behind(&proposal_base_tip, commits.last().context("no commits")?)?;
+    // commits_after_base already proved that the tip descends from the
+    // preserved base and selected the full difference. After a target merge
+    // the oldest commit in that difference can predate the base itself.
+    let complete_update = preserved_base.is_some() && automatic_commits.as_ref() == Some(&commits);
+    if !complete_update {
+        let (first_commit_ahead, behind) = git_repo
+            .get_commits_ahead_behind(&proposal_base_tip, commits.last().context("no commits")?)?;
 
-    check_commits_are_suitable_for_proposal(
-        cli_args,
-        &first_commit_ahead,
-        &commits,
-        &behind,
-        &proposal_base_name,
-        &proposal_base_tip,
-        !args.force_patch && !args.no_cover_letter,
-    )?;
+        check_commits_are_suitable_for_proposal(
+            cli_args,
+            &first_commit_ahead,
+            &commits,
+            &behind,
+            &proposal_base_name,
+            &proposal_base_tip,
+            !args.force_patch && !args.no_cover_letter,
+        )?;
+    }
 
     let commits_too_big = git_repo.are_commits_too_big_for_patches(&commits);
     let has_submodules = git_repo.do_commits_contain_submodules(&commits);
@@ -690,9 +728,7 @@ pub async fn launch(
             .or_else(|| events.first())
             .context("proposal generated no root event")?;
         let tip = commits.last().context("proposal has no commits")?;
-        let remote =
-            ngit::repo_ref::get_nostr_remote_for_resolved_coordinate(&git_repo, &selected_repo)
-                .await?;
+        let remote = get_nostr_remote_for_resolved_coordinate(&git_repo, &selected_repo).await?;
         if let Some(remote) = remote {
             setup_sent_pr_tracking(&git_repo, &remote.name, root, tip)
                 .context("PR was published, but local upstream tracking could not be configured")?;
@@ -739,6 +775,42 @@ pub async fn launch(
     }
     // TODO check if there is already a similarly named
     Ok(())
+}
+
+/// A local target branch can contain the contributor's unpublished PR.
+/// Only advance the recorded base against history from the destination.
+async fn published_target_tip(
+    repo: &Repo,
+    repo_ref: &RepoRef,
+    selected: &ResolvedRepoCoordinate,
+    target: Option<&str>,
+) -> Result<Option<Sha1Hash>> {
+    let state = get_optional_state_from_cache(Some(repo.get_path()?), repo_ref)
+        .await
+        .context("failed to read the repository state for the PR update")?;
+    let branch = target.map(str::to_owned).or_else(|| {
+        state
+            .as_ref()
+            .and_then(|state| default_branch_from_state(&state.state))
+    });
+    let state_tip = state
+        .as_ref()
+        .zip(branch.as_deref())
+        .and_then(|(state, branch)| state.state.get(&format!("refs/heads/{branch}")))
+        .and_then(|oid| repo.get_commit_or_tip_of_reference(oid).ok());
+    if state_tip.is_some() {
+        return Ok(state_tip);
+    }
+
+    // A repository may have no state event, or we may not have fetched
+    // its latest commit. Use only this destination's tracking ref then.
+    let Some(remote) = get_nostr_remote_for_resolved_coordinate(repo, selected).await? else {
+        return Ok(None);
+    };
+    let branch = branch.as_deref().unwrap_or("HEAD");
+    Ok(repo
+        .get_commit_or_tip_of_reference(&format!("refs/remotes/{}/{branch}", remote.name))
+        .ok())
 }
 
 fn setup_sent_pr_tracking(repo: &Repo, remote: &str, root: &Event, tip: &Sha1Hash) -> Result<()> {
