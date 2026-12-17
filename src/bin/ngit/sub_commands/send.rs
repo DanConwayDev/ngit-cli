@@ -271,7 +271,19 @@ pub async fn launch(
         .map(|branch| resolve_target_branch_tip(&git_repo, branch))
         .transpose()?;
 
-    let head = git_repo.get_head_commit()?;
+    // A range can stop before HEAD. Use its newest commit for both stack
+    // inference and the merge base that will accompany the published tip.
+    let (proposal_tip, requested_commits) = if args.since_or_range.is_empty() {
+        (git_repo.get_head_commit()?, None)
+    } else {
+        let commits = git_repo
+            .parse_starting_commits(&args.since_or_range)
+            .context("failed to parse specified starting commit or range")?;
+        let tip = *commits.first().context(
+            "no commits selected in the specified range. Choose a range containing your changes",
+        )?;
+        (tip, Some(commits))
+    };
     let target_tips = if let Some(target_tip) = target_tip {
         vec![target_tip]
     } else {
@@ -316,7 +328,7 @@ pub async fn launch(
             canonical_root_id,
             proposal_details.and_then(|(_, events, _)| events.first()),
             proposal_author.unwrap_or(user_ref.public_key),
-            &head,
+            &proposal_tip,
             &target_tips,
         )
         .await?
@@ -332,7 +344,7 @@ pub async fn launch(
         if selected_base.is_none() && matches!(inference, ProposalBaseInference::NotFound) {
             proposal_details
                 .and_then(|(_, events, _)| events.first())
-                .map(|latest| merge_base_for_fast_forward_update(&git_repo, latest, &head))
+                .map(|latest| merge_base_for_fast_forward_update(&git_repo, latest, &proposal_tip))
                 .transpose()?
                 .flatten()
                 .map(|commit| ExplicitBase {
@@ -349,7 +361,7 @@ pub async fn launch(
         (None, Some(base)) => Some(merge_base_to_publish(
             &git_repo,
             base.commit,
-            &head,
+            &proposal_tip,
             &target_tips,
         )?),
         (None, None) => None,
@@ -363,11 +375,11 @@ pub async fn launch(
     };
 
     let automatic_commits = if let Some(base) = &explicit_base {
-        let mut commits = commits_after_base(&git_repo, base, &head)?;
+        let mut commits = commits_after_base(&git_repo, base, &proposal_tip)?;
         commits.reverse();
         Some(commits)
     } else if let Some(branch) = &target_branch {
-        let mut commits = git_repo.get_commits_ahead_of_branch(&head, branch)?;
+        let mut commits = git_repo.get_commits_ahead_of_branch(&proposal_tip, branch)?;
         commits.reverse();
         Some(commits)
     } else {
@@ -392,39 +404,35 @@ pub async fn launch(
     }
 
     let mut commits: Vec<Sha1Hash> = {
-        if args.since_or_range.is_empty() {
-            if let Some(commits) = &automatic_commits {
-                commits.clone()
-            } else if cli_args.interactive {
-                let branch_name = git_repo.get_checked_out_branch_name()?;
-                let proposed_commits = if branch_name.eq(main_branch_name) {
-                    vec![main_tip]
-                } else {
-                    let (_, _, ahead, _) = identify_ahead_behind(&git_repo, &None, &None)?;
-                    ahead
-                };
-                choose_commits(&git_repo, proposed_commits)?
+        if let Some(commits) = requested_commits {
+            commits
+        } else if let Some(commits) = &automatic_commits {
+            commits.clone()
+        } else if cli_args.interactive {
+            let branch_name = git_repo.get_checked_out_branch_name()?;
+            let proposed_commits = if branch_name.eq(main_branch_name) {
+                vec![main_tip]
             } else {
-                // --defaults was validated above, so we know it's set
-                let branch_name = git_repo.get_checked_out_branch_name()?;
-                let proposed_commits = if branch_name.eq(main_branch_name) {
-                    vec![main_tip]
-                } else {
-                    let (_, _, ahead, _) = identify_ahead_behind(&git_repo, &None, &None)?;
-                    ahead
-                };
-                if proposed_commits.len() > 10 && !cli_args.force {
-                    bail!(
-                        "too many commits ({}). choose where your proposed changes start with --base <commit-or-ref> (PRs only), specify a range, or use --force to send all selected commits",
-                        proposed_commits.len()
-                    );
-                }
-                proposed_commits
-            }
+                let (_, _, ahead, _) = identify_ahead_behind(&git_repo, &None, &None)?;
+                ahead
+            };
+            choose_commits(&git_repo, proposed_commits)?
         } else {
-            git_repo
-                .parse_starting_commits(&args.since_or_range)
-                .context("failed to parse specified starting commit or range")?
+            // --defaults was validated above, so we know it's set
+            let branch_name = git_repo.get_checked_out_branch_name()?;
+            let proposed_commits = if branch_name.eq(main_branch_name) {
+                vec![main_tip]
+            } else {
+                let (_, _, ahead, _) = identify_ahead_behind(&git_repo, &None, &None)?;
+                ahead
+            };
+            if proposed_commits.len() > 10 && !cli_args.force {
+                bail!(
+                    "too many commits ({}). choose where your proposed changes start with --base <commit-or-ref> (PRs only), specify a range, or use --force to send all selected commits",
+                    proposed_commits.len()
+                );
+            }
+            proposed_commits
         }
     };
 

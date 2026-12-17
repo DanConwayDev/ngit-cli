@@ -14,7 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Previously a fast-forward update repeated the original fork point, so
   clients such as gitworkshop.dev reported that the recorded merge base
   differed from Git. A base that is not yet in the target branch, such as
-  the tip of a parent PR in a stack, is still kept.
+  the tip of a parent PR in a stack, is still kept. When sending a range,
+  `ngit send` uses the end of the range to determine the PR base.
 
 - PR pushes keep the full branch name and refuse ambiguous updates, even
   with `--force`. A display alias, a possibly truncated 60-character tag,

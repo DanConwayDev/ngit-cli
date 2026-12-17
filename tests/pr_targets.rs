@@ -119,6 +119,9 @@ async fn updates_recompute_the_merge_base_after_merging_the_target() -> Result<(
         contributor
             .git_ok(["checkout", branch], "check out proposal")
             .await?;
+        if use_send {
+            commit_file(&contributor, "more.md", "more", "extend proposal").await?;
+        }
         contributor
             .git_ok(
                 [
@@ -134,6 +137,26 @@ async fn updates_recompute_the_merge_base_after_merging_the_target() -> Result<(
             .await?;
         let synced_tip = contributor.rev_parse("HEAD").await?;
         if use_send {
+            // Publish only through the first parent before sending the merge.
+            // The target's new tip is not an ancestor of this partial update.
+            let before_merge = contributor.rev_parse("HEAD^1").await?;
+            ngit_ok(
+                &contributor,
+                &[
+                    "send",
+                    &format!("{fork_point}..HEAD^1"),
+                    "--defaults",
+                    "--in-reply-to",
+                    &root.id.to_hex(),
+                ],
+            )
+            .await?;
+            let partial = find_pr_update_at(&harness, &before_merge).await?;
+            assert_eq!(
+                tag_value(&partial, "merge-base").as_deref(),
+                Some(fork_point.as_str())
+            );
+
             ngit_ok(
                 &contributor,
                 &[
