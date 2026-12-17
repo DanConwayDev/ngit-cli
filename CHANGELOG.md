@@ -9,18 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- A PR update published after merging the target branch into the PR
-  records the new most recent common ancestor in its `merge-base` tag.
-  Previously a fast-forward update repeated the original fork point, so
-  clients such as gitworkshop.dev reported that the recorded merge base
-  differed from Git. A base that is not yet in the target branch, such as
-  the tip of a parent PR in a stack, is still kept. When sending a range,
-  `ngit send` uses the end of the range to determine the PR base. Further
-  updates after a target merge no longer require a rebase or `--force`.
-  Both `ngit send` and `git push` keep unpublished local target changes
-  from hiding part or all of the PR diff. A target branch pushed together
-  with a PR update counts toward its new merge base. `ngit send` reports
-  repository state cache errors when refreshing the base.
+- After merging the target branch into a PR, a fast-forward update now
+  records the new common ancestor in `merge-base`. Both `git push` and
+  `ngit send` keep unpublished local target changes out of that calculation
+  and preserve unlanded stack bases. A target branch pushed together with
+  a PR update counts toward its new base.
+
+- `ngit send` uses the end of a requested range to determine the PR base
+  and reports repository state cache errors. Follow-up updates can include
+  PR commits that predate the merged target. The first update that includes
+  the merge still counts merged target commits toward the ten-commit limit
+  for non-interactive sends without `--force`.
 
 - PR pushes keep the full branch name and refuse ambiguous updates, even
   with `--force`. A display alias, a possibly truncated 60-character tag,
