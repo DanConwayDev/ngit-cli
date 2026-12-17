@@ -366,7 +366,7 @@ pub async fn launch(
         )?),
         (None, None) => None,
     };
-    let explicit_base = selected_base.or(preserved_base);
+    let explicit_base = selected_base.as_ref().or(preserved_base.as_ref());
 
     let proposal_metadata = ngit::push::ProposalMetadata {
         target_branch: target_branch.clone(),
@@ -374,7 +374,7 @@ pub async fn launch(
         branch_name: None,
     };
 
-    let automatic_commits = if let Some(base) = &explicit_base {
+    let automatic_commits = if let Some(base) = explicit_base {
         let mut commits = commits_after_base(&git_repo, base, &proposal_tip)?;
         commits.reverse();
         Some(commits)
@@ -386,7 +386,7 @@ pub async fn launch(
         None
     };
 
-    let (proposal_base_name, proposal_base_tip) = if let Some(base) = &explicit_base {
+    let (proposal_base_name, proposal_base_tip) = if let Some(base) = explicit_base {
         (base.description.clone(), base.commit)
     } else if let Some(branch) = &target_branch {
         (
@@ -460,18 +460,24 @@ pub async fn launch(
         );
     }
 
-    let (first_commit_ahead, behind) = git_repo
-        .get_commits_ahead_behind(&proposal_base_tip, commits.last().context("no commits")?)?;
+    // commits_after_base already proved that the tip descends from the
+    // preserved base and selected the full difference. After a target merge
+    // the oldest commit in that difference can predate the base itself.
+    let complete_update = preserved_base.is_some() && automatic_commits.as_ref() == Some(&commits);
+    if !complete_update {
+        let (first_commit_ahead, behind) = git_repo
+            .get_commits_ahead_behind(&proposal_base_tip, commits.last().context("no commits")?)?;
 
-    check_commits_are_suitable_for_proposal(
-        cli_args,
-        &first_commit_ahead,
-        &commits,
-        &behind,
-        &proposal_base_name,
-        &proposal_base_tip,
-        !args.force_patch && !args.no_cover_letter,
-    )?;
+        check_commits_are_suitable_for_proposal(
+            cli_args,
+            &first_commit_ahead,
+            &commits,
+            &behind,
+            &proposal_base_name,
+            &proposal_base_tip,
+            !args.force_patch && !args.no_cover_letter,
+        )?;
+    }
 
     let commits_too_big = git_repo.are_commits_too_big_for_patches(&commits);
     let has_submodules = git_repo.do_commits_contain_submodules(&commits);

@@ -15,7 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   clients such as gitworkshop.dev reported that the recorded merge base
   differed from Git. A base that is not yet in the target branch, such as
   the tip of a parent PR in a stack, is still kept. When sending a range,
-  `ngit send` uses the end of the range to determine the PR base.
+  `ngit send` uses the end of the range to determine the PR base. Further
+  updates after a target merge no longer require a rebase or `--force`.
 
 - PR pushes keep the full branch name and refuse ambiguous updates, even
   with `--force`. A display alias, a possibly truncated 60-character tag,

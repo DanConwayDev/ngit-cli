@@ -179,6 +179,27 @@ async fn updates_recompute_the_merge_base_after_merging_the_target() -> Result<(
             tag_value(&update, "merge-base").as_deref(),
             Some(advanced_target.as_str())
         );
+
+        // The next send reads the new base from the previous update. The
+        // original proposal commit still predates that base.
+        commit_file(
+            &contributor,
+            "follow-up.md",
+            branch,
+            "follow up after merge",
+        )
+        .await?;
+        ngit_ok(
+            &contributor,
+            &["send", "--defaults", "--in-reply-to", &root.id.to_hex()],
+        )
+        .await?;
+        let tip = contributor.rev_parse("HEAD").await?;
+        let follow_up = find_pr_update_at(&harness, &tip).await?;
+        assert_eq!(
+            tag_value(&follow_up, "merge-base").as_deref(),
+            Some(advanced_target.as_str())
+        );
     }
     Ok(())
 }
