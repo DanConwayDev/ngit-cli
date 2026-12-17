@@ -5,8 +5,8 @@ use bitcoin_hashes::sha1::Hash as Sha1Hash;
 use console::Style;
 use ngit::{
     client::{
-        Params, get_all_proposal_patch_pr_pr_update_events_from_cache, get_state_from_cache,
-        send_events, send_events_with_proposal_receipts,
+        Params, get_all_proposal_patch_pr_pr_update_events_from_cache,
+        get_optional_state_from_cache, send_events, send_events_with_proposal_receipts,
     },
     git_events::{
         EventRefType, KIND_PULL_REQUEST, generate_cover_letter_and_patch_events, tag_value,
@@ -785,9 +785,9 @@ async fn published_target_tip(
     selected: &ResolvedRepoCoordinate,
     target: Option<&str>,
 ) -> Result<Option<Sha1Hash>> {
-    let state = get_state_from_cache(Some(repo.get_path()?), repo_ref)
+    let state = get_optional_state_from_cache(Some(repo.get_path()?), repo_ref)
         .await
-        .ok();
+        .context("failed to read the repository state for the PR update")?;
     let branch = target.map(str::to_owned).or_else(|| {
         state
             .as_ref()

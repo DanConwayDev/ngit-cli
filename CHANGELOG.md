@@ -19,7 +19,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   updates after a target merge no longer require a rebase or `--force`.
   Both `ngit send` and `git push` keep unpublished local target changes
   from hiding part or all of the PR diff. A target branch pushed together
-  with a PR update counts toward its new merge base.
+  with a PR update counts toward its new merge base. `ngit send` reports
+  repository state cache errors when refreshing the base.
 
 - PR pushes keep the full branch name and refuse ambiguous updates, even
   with `--force`. A display alias, a possibly truncated 60-character tag,
