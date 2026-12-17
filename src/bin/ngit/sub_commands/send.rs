@@ -372,7 +372,7 @@ pub async fn launch(
                 &git_repo,
                 base.commit,
                 &proposal_tip,
-                published_target.as_slice(),
+                published_target,
             )?)
         }
         (None, None) => None,

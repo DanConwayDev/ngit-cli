@@ -17,8 +17,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the tip of a parent PR in a stack, is still kept. When sending a range,
   `ngit send` uses the end of the range to determine the PR base. Further
   updates after a target merge no longer require a rebase or `--force`.
-  Sending an update from local `main` keeps unpublished changes in the
-  PR diff by using the destination's published target.
+  Both `ngit send` and `git push` keep unpublished local target changes
+  from hiding part or all of the PR diff. A target branch pushed together
+  with a PR update counts toward its new merge base.
 
 - PR pushes keep the full branch name and refuse ambiguous updates, even
   with `--force`. A display alias, a possibly truncated 60-character tag,

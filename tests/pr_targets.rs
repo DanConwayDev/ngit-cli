@@ -111,6 +111,118 @@ async fn send_update_from_local_main_keeps_unpublished_changes_in_the_pr() -> Re
     Ok(())
 }
 
+#[rstest::rstest]
+#[case::maintainer_with_local_merge(CloneLogin::AsMaintainer, false)]
+#[case::contributor_with_explicit_target(CloneLogin::AsContributor {
+    display_name: "explicit target contributor".into(),
+}, true)]
+#[tokio::test]
+async fn push_update_ignores_unpublished_target_history(
+    #[case] login: CloneLogin,
+    #[case] explicit_target: bool,
+) -> Result<()> {
+    let harness = Harness::builder(
+        env!("CARGO_BIN_EXE_ngit"),
+        env!("CARGO_BIN_EXE_git-remote-nostr"),
+    )
+    .with_relay("default")
+    .with_grasp_server("repo")
+    .build()
+    .await?;
+    let (_publisher, published) = harness.publish_repo(PublishRepoOpts::default()).await?;
+    let repo = harness.clone_published_repo(&published, login).await?;
+    let target = repo.rev_parse("origin/main").await?;
+    let branch = "pr/local-target";
+    repo.git_ok(["checkout", "-b", branch], "start proposal")
+        .await?;
+    commit_file(&repo, "first.md", "first", "first change").await?;
+    if explicit_target {
+        repo.nostr_push(["origin", branch, "-o", "target-branch=main"])
+            .await?;
+        commit_file(&repo, "second.md", "second", "extend proposal").await?;
+        // Local main contains the entire proposal.
+        repo.git_ok(["branch", "-f", "main", "HEAD"], "advance local main")
+            .await?;
+    } else {
+        repo.nostr_push(["origin", branch]).await?;
+        // A maintainer tested the original PR locally before extending it.
+        repo.git_ok(["checkout", "main"], "check out main").await?;
+        repo.git_ok(
+            [
+                "merge",
+                "--no-ff",
+                "--no-gpg-sign",
+                "-m",
+                "trial merge",
+                branch,
+            ],
+            "merge proposal locally",
+        )
+        .await?;
+        repo.git_ok(["checkout", branch], "resume proposal").await?;
+        commit_file(&repo, "second.md", "second", "extend proposal").await?;
+    }
+    let tip = repo.rev_parse("HEAD").await?;
+    repo.nostr_push(["origin", branch]).await?;
+    assert_eq!(repo.rev_parse("origin/main").await?, target);
+    let update = find_pr_update_at(&harness, &tip).await?;
+    assert_eq!(
+        tag_value(&update, "merge-base").as_deref(),
+        Some(target.as_str())
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn push_update_uses_explicit_target_published_in_same_batch() -> Result<()> {
+    let harness = Harness::builder(
+        env!("CARGO_BIN_EXE_ngit"),
+        env!("CARGO_BIN_EXE_git-remote-nostr"),
+    )
+    .with_relay("default")
+    .with_grasp_server("repo")
+    .build()
+    .await?;
+    let (repo, _) = harness.publish_repo(PublishRepoOpts::default()).await?;
+    let branch = "pr/release-fix";
+    repo.git_ok(["checkout", "-b", "release"], "create target")
+        .await?;
+    commit_file(&repo, "release.md", "release", "start release").await?;
+    repo.nostr_push(["origin", "release"]).await?;
+    repo.git_ok(["checkout", "-b", branch], "start proposal")
+        .await?;
+    commit_file(&repo, "fix.md", "fix", "release fix").await?;
+    repo.nostr_push(["origin", branch, "-o", "target-branch=release"])
+        .await?;
+
+    repo.git_ok(["checkout", "release"], "check out target")
+        .await?;
+    commit_file(&repo, "update.md", "update", "advance target").await?;
+    let target = repo.rev_parse("HEAD").await?;
+    repo.git_ok(["checkout", branch], "resume proposal").await?;
+    repo.git_ok(
+        [
+            "merge",
+            "--no-ff",
+            "--no-gpg-sign",
+            "-m",
+            "merge target",
+            "release",
+        ],
+        "merge advanced target",
+    )
+    .await?;
+    let tip = repo.rev_parse("HEAD").await?;
+    repo.nostr_push(["origin", branch, "release"]).await?;
+    assert_eq!(repo.rev_parse("origin/release").await?, target);
+    let update = find_pr_update_at(&harness, &tip).await?;
+    assert_eq!(
+        tag_value(&update, "merge-base").as_deref(),
+        Some(target.as_str())
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn updates_recompute_the_merge_base_after_merging_the_target() -> Result<()> {
     let harness = Harness::builder(

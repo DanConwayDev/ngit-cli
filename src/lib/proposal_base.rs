@@ -169,35 +169,25 @@ pub fn merge_base_for_fast_forward_update(
     }
 }
 
-/// The `merge-base` to record for a fast-forward update that preserved
-/// `preserved` from the previous event.
-///
-/// A base that is still outside the target branch, such as an unlanded stack
-/// parent, is recorded unchanged. A base the target already contains is an
-/// ordinary fork point: merging the target into the proposal moves the most
-/// recent common ancestor forward, so the current common ancestor with the
-/// most advanced target tip is recorded instead of the stale value.
+/// Refresh a preserved base against the destination's published or planned
+/// target. A missing target or an unlanded stack parent keeps the old base.
 pub fn merge_base_to_publish(
     git_repo: &Repo,
     preserved: Sha1Hash,
     tip: &Sha1Hash,
-    target_tips: &[Sha1Hash],
+    published_target: Option<Sha1Hash>,
 ) -> Result<Sha1Hash> {
-    if !target_contains(git_repo, target_tips, &preserved)? {
+    let Some(target) = published_target else {
+        return Ok(preserved);
+    };
+    if target == preserved || !git_repo.ancestor_of(&target, &preserved)? {
         return Ok(preserved);
     }
-    // Among the common ancestors with each target tip, choose the one that
-    // excludes the most commits, as for a new proposal.
-    let mut best = preserved;
-    for target in target_tips {
-        let Ok(base) = git_repo.get_merge_base(tip, target) else {
-            continue;
-        };
-        if base != best && git_repo.ancestor_of(&base, &best)? {
-            best = base;
-        }
+    let base = git_repo.get_merge_base(tip, &target)?;
+    if base != preserved && git_repo.ancestor_of(&base, &preserved)? {
+        return Ok(base);
     }
-    Ok(best)
+    Ok(preserved)
 }
 
 fn proposal_merge_base(latest: &Event) -> Result<Option<Sha1Hash>> {
@@ -750,22 +740,22 @@ mod tests {
 
         // An unlanded stack parent is recorded unchanged.
         assert_eq!(
-            merge_base_to_publish(&git_repo, parent_tip, &tip, &[fork_point])?,
+            merge_base_to_publish(&git_repo, parent_tip, &tip, Some(fork_point))?,
             parent_tip
         );
         // A fork point that is still the most recent common ancestor stays.
         assert_eq!(
-            merge_base_to_publish(&git_repo, fork_point, &tip, &[fork_point])?,
+            merge_base_to_publish(&git_repo, fork_point, &tip, Some(fork_point))?,
             fork_point
         );
-        // Once the proposal contains a more advanced target tip, that tip
-        // replaces the fork point, whichever target tip is listed first.
-        for target_tips in [[fork_point, parent_tip], [parent_tip, fork_point]] {
-            assert_eq!(
-                merge_base_to_publish(&git_repo, fork_point, &tip, &target_tips)?,
-                parent_tip
-            );
-        }
+        assert_eq!(
+            merge_base_to_publish(&git_repo, fork_point, &tip, None)?,
+            fork_point
+        );
+        assert_eq!(
+            merge_base_to_publish(&git_repo, fork_point, &tip, Some(parent_tip))?,
+            parent_tip
+        );
         Ok(())
     }
 

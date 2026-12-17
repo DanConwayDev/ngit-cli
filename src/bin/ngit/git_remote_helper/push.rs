@@ -635,6 +635,7 @@ async fn create_events_and_proposals(
         git_server_push_options,
         git_server,
         &proposal_default,
+        proposal_state,
         proposal_options,
     )
     .await?;
@@ -796,6 +797,29 @@ fn proposal_for_push<'a>(
     Ok(found)
 }
 
+/// Resolve the inherited target from the same destination state as the
+/// default branch, including any target update planned in this push.
+async fn explicit_target_tip_for_update(
+    git_repo: &Repo,
+    repo_ref: &RepoRef,
+    signer: &Arc<NgitSigner>,
+    term: &Term,
+    proposal_state: &HashMap<String, String>,
+    branch: &str,
+) -> Result<Option<Sha1Hash>> {
+    let Some(oid) = proposal_state.get(&format!("refs/heads/{branch}")) else {
+        return Ok(None);
+    };
+    let tip = Sha1Hash::from_str(oid)
+        .with_context(|| format!("invalid commit for PR target '{branch}' in repository state"))?;
+    ngit::fetch::ensure_commit_local(oid, git_repo, repo_ref, &[], term, Some(signer))
+        .await
+        .with_context(|| {
+            format!("failed to fetch PR target '{branch}' for proposal base calculation")
+        })?;
+    Ok(Some(tip))
+}
+
 #[allow(clippy::too_many_lines)]
 #[allow(clippy::too_many_arguments)]
 async fn process_proposal_refspecs(
@@ -810,6 +834,7 @@ async fn process_proposal_refspecs(
     git_server_push_options: &[String],
     git_server: Option<&str>,
     default_branch: &ProposalDefaultBranch<'_>,
+    proposal_state: &HashMap<String, String>,
     proposal_options: &super::ProposalOptions,
 ) -> Result<(ProposalPushResult, Vec<String>)> {
     let mut result = ProposalPushResult::default();
@@ -933,22 +958,41 @@ async fn process_proposal_refspecs(
                         .context("existing proposal has no tip event")?,
                     &tip_of_pushed_branch,
                 )?
-                .map(|base| {
-                    merge_base_to_publish(git_repo, base, &tip_of_pushed_branch, &target_tips)
-                })
-                .transpose()?
             } else {
                 None
+            };
+            // Local tips can guide stack inference, but they may contain
+            // unpublished PR commits. Only the destination can advance the base.
+            let published_base = if let Some(base) = preserved_base {
+                let target = match &inherited_target {
+                    Some(branch) => {
+                        explicit_target_tip_for_update(
+                            git_repo,
+                            repo_ref,
+                            signer,
+                            term,
+                            proposal_state,
+                            branch,
+                        )
+                        .await?
+                    }
+                    None => default_branch.tip,
+                };
+                Some(merge_base_to_publish(
+                    git_repo,
+                    base,
+                    &tip_of_pushed_branch,
+                    target,
+                )?)
+            } else {
+                selected_base.as_ref().map(|base| base.commit)
             };
             if let Some(base) = &selected_base {
                 commits_after_base(git_repo, base, &tip_of_pushed_branch)?;
             }
             let proposal_metadata = ngit::push::ProposalMetadata {
                 target_branch: inherited_target,
-                explicit_base: selected_base
-                    .as_ref()
-                    .map(|base| base.commit)
-                    .or(preserved_base),
+                explicit_base: published_base,
                 branch_name: Some(to.to_string()),
             };
             if proposal.pubkey == user_ref.public_key
