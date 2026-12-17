@@ -5,8 +5,8 @@ use bitcoin_hashes::sha1::Hash as Sha1Hash;
 use console::Style;
 use ngit::{
     client::{
-        Params, get_all_proposal_patch_pr_pr_update_events_from_cache, send_events,
-        send_events_with_proposal_receipts,
+        Params, get_all_proposal_patch_pr_pr_update_events_from_cache, get_state_from_cache,
+        send_events, send_events_with_proposal_receipts,
     },
     git_events::{
         EventRefType, KIND_PULL_REQUEST, generate_cover_letter_and_patch_events, tag_value,
@@ -18,6 +18,8 @@ use ngit::{
     },
     push::select_servers_push_refs_and_generate_pr_or_pr_update_event_with_receipts,
     repo_lookup::RepositoryLookup,
+    repo_ref::{RepoRef, ResolvedRepoCoordinate, get_nostr_remote_for_resolved_coordinate},
+    repo_state::default_branch_from_state,
     utils::{get_all_proposals, get_open_or_draft_proposals, proposal_tip_is_pr_or_pr_update},
 };
 use nostr::prelude::{ToBech32, event::Event, nip10::Nip10Tag, nip19::Nip19Event};
@@ -358,12 +360,21 @@ pub async fn launch(
     // `merge-base` follows a target that was merged into the proposal.
     let published_base = match (&selected_base, &preserved_base) {
         (Some(base), _) => Some(base.commit),
-        (None, Some(base)) => Some(merge_base_to_publish(
-            &git_repo,
-            base.commit,
-            &proposal_tip,
-            &target_tips,
-        )?),
+        (None, Some(base)) => {
+            let published_target = published_target_tip(
+                &git_repo,
+                &repo_ref,
+                &selected_repo,
+                target_branch.as_deref(),
+            )
+            .await?;
+            Some(merge_base_to_publish(
+                &git_repo,
+                base.commit,
+                &proposal_tip,
+                published_target.as_slice(),
+            )?)
+        }
         (None, None) => None,
     };
     let explicit_base = selected_base.as_ref().or(preserved_base.as_ref());
@@ -717,9 +728,7 @@ pub async fn launch(
             .or_else(|| events.first())
             .context("proposal generated no root event")?;
         let tip = commits.last().context("proposal has no commits")?;
-        let remote =
-            ngit::repo_ref::get_nostr_remote_for_resolved_coordinate(&git_repo, &selected_repo)
-                .await?;
+        let remote = get_nostr_remote_for_resolved_coordinate(&git_repo, &selected_repo).await?;
         if let Some(remote) = remote {
             setup_sent_pr_tracking(&git_repo, &remote.name, root, tip)
                 .context("PR was published, but local upstream tracking could not be configured")?;
@@ -766,6 +775,42 @@ pub async fn launch(
     }
     // TODO check if there is already a similarly named
     Ok(())
+}
+
+/// A local target branch can contain the contributor's unpublished PR.
+/// Only advance the recorded base against history from the destination.
+async fn published_target_tip(
+    repo: &Repo,
+    repo_ref: &RepoRef,
+    selected: &ResolvedRepoCoordinate,
+    target: Option<&str>,
+) -> Result<Option<Sha1Hash>> {
+    let state = get_state_from_cache(Some(repo.get_path()?), repo_ref)
+        .await
+        .ok();
+    let branch = target.map(str::to_owned).or_else(|| {
+        state
+            .as_ref()
+            .and_then(|state| default_branch_from_state(&state.state))
+    });
+    let state_tip = state
+        .as_ref()
+        .zip(branch.as_deref())
+        .and_then(|(state, branch)| state.state.get(&format!("refs/heads/{branch}")))
+        .and_then(|oid| repo.get_commit_or_tip_of_reference(oid).ok());
+    if state_tip.is_some() {
+        return Ok(state_tip);
+    }
+
+    // A repository may have no state event, or we may not have fetched
+    // its latest commit. Use only this destination's tracking ref then.
+    let Some(remote) = get_nostr_remote_for_resolved_coordinate(repo, selected).await? else {
+        return Ok(None);
+    };
+    let branch = branch.as_deref().unwrap_or("HEAD");
+    Ok(repo
+        .get_commit_or_tip_of_reference(&format!("refs/remotes/{}/{branch}", remote.name))
+        .ok())
 }
 
 fn setup_sent_pr_tracking(repo: &Repo, remote: &str, root: &Event, tip: &Sha1Hash) -> Result<()> {

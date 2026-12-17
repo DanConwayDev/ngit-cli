@@ -62,6 +62,56 @@ async fn send_and_git_push_accept_an_explicit_default_target() -> Result<()> {
 }
 
 #[tokio::test]
+async fn send_update_from_local_main_keeps_unpublished_changes_in_the_pr() -> Result<()> {
+    let harness = Harness::builder(
+        env!("CARGO_BIN_EXE_ngit"),
+        env!("CARGO_BIN_EXE_git-remote-nostr"),
+    )
+    .with_relay("default")
+    .with_grasp_server("repo")
+    .build()
+    .await?;
+    let (_publisher, published) = harness.publish_repo(PublishRepoOpts::default()).await?;
+    let contributor = harness
+        .clone_published_repo(
+            &published,
+            CloneLogin::AsContributor {
+                display_name: "local main contributor".into(),
+            },
+        )
+        .await?;
+    let target = contributor.rev_parse("origin/main").await?;
+    commit_file(&contributor, "first.md", "first", "first change").await?;
+    ngit_ok(&contributor, &["send", "--defaults", "--force-pr"]).await?;
+    let root = harness
+        .grasp("repo")
+        .events(Filter::new().kind(KIND_PULL_REQUEST))
+        .await?
+        .into_iter()
+        .next()
+        .context("missing PR from main")?;
+    assert_eq!(
+        tag_value(&root, "merge-base").as_deref(),
+        Some(target.as_str())
+    );
+
+    commit_file(&contributor, "second.md", "second", "extend proposal").await?;
+    ngit_ok(
+        &contributor,
+        &["send", "--defaults", "--in-reply-to", &root.id.to_hex()],
+    )
+    .await?;
+    let tip = contributor.rev_parse("main").await?;
+    assert_ne!(tip, target);
+    let update = find_pr_update_at(&harness, &tip).await?;
+    assert_eq!(
+        tag_value(&update, "merge-base").as_deref(),
+        Some(target.as_str())
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn updates_recompute_the_merge_base_after_merging_the_target() -> Result<()> {
     let harness = Harness::builder(
         env!("CARGO_BIN_EXE_ngit"),
