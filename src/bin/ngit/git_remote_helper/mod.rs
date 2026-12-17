@@ -122,35 +122,44 @@ fn parse_cas_option(value: &str) -> Result<(String, Option<String>)> {
     Ok((ref_name.to_string(), expected))
 }
 
-/// Strip git's c-style quoting from a push-option value.
-///
-/// When a push-option value contains special characters (like
-/// backslashes), git wraps the entire `key=value` string in double
-/// quotes and doubles every backslash. This function reverses that:
-/// it strips the surrounding quotes and un-doubles backslashes.
-///
-/// If the string is not quoted, it is returned unchanged.
-fn strip_git_quoting(s: &str) -> String {
-    if s.starts_with('"') && s.ends_with('"') && s.len() >= 2 {
-        let inner = &s[1..s.len() - 1];
-        let mut result = String::with_capacity(inner.len());
-        let mut chars = inner.chars().peekable();
-        while let Some(c) = chars.next() {
-            if c == '\\' {
-                if let Some(&next) = chars.peek() {
-                    chars.next();
-                    result.push(next);
-                } else {
-                    result.push(c);
-                }
-            } else {
-                result.push(c);
-            }
+/// Undo Git's C-style quoting of a complete push option. Each octal
+/// escape represents one byte, so decode UTF-8 only after unquoting.
+fn strip_git_quoting(s: &str) -> Result<String> {
+    let [b'"', inner @ .., b'"'] = s.as_bytes() else {
+        return Ok(s.to_owned());
+    };
+
+    let mut result = Vec::with_capacity(inner.len());
+    let mut bytes = inner.iter().copied();
+    while let Some(byte) = bytes.next() {
+        if byte != b'\\' {
+            result.push(byte);
+            continue;
         }
-        result
-    } else {
-        s.to_string()
+        result.push(match bytes.next() {
+            Some(c @ (b'\\' | b'"')) => c,
+            Some(b'a') => 0x07,
+            Some(b'b') => 0x08,
+            Some(b'n') => b'\n',
+            Some(b't') => b'\t',
+            Some(b'v') => 0x0b,
+            Some(b'f') => 0x0c,
+            Some(b'r') => b'\r',
+            Some(first @ b'0'..=b'3') => {
+                let (Some(mid @ b'0'..=b'7'), Some(last @ b'0'..=b'7')) =
+                    (bytes.next(), bytes.next())
+                else {
+                    bail!("invalid octal escape in Git push option");
+                };
+                (first - b'0') * 64 + (mid - b'0') * 8 + (last - b'0')
+            }
+            _ => bail!("invalid escape in Git push option"),
+        });
     }
+    if result.contains(&0) || result.contains(&b'\n') {
+        bail!("Git push options cannot contain NUL or newline");
+    }
+    String::from_utf8(result).context("Git push option is not valid UTF-8")
 }
 
 /// Decode escape sequences in push-option values.
@@ -239,7 +248,13 @@ fn respond_to_option(tokens: &[&str], push_options: &mut PushOptions) -> bool {
             Err(error) => println!("error invalid verbosity: {error}"),
         },
         ["option", "push-option", rest @ ..] => {
-            let option = strip_git_quoting(&rest.join(" "));
+            let option = match strip_git_quoting(&rest.join(" ")) {
+                Ok(option) => option,
+                Err(error) => {
+                    println!("error {error}");
+                    return true;
+                }
+            };
             let handled_by_ngit = if let Some((key, value)) = option.split_once('=') {
                 apply_ngit_push_option(push_options, key, value)
             } else {
@@ -994,15 +1009,44 @@ mod tests {
         // Git sends: "description=First line\\nSecond line"
         // After strip: description=First line\nSecond line
         assert_eq!(
-            strip_git_quoting(r#""description=First line\\nSecond line""#),
+            strip_git_quoting(r#""description=First line\\nSecond line""#).unwrap(),
             r"description=First line\nSecond line"
         );
     }
 
     #[test]
+    fn strip_git_quoting_decodes_bytes_once() {
+        assert_eq!(
+            strip_git_quoting(r#""title=\"\342\206\222\"\t\\342\\206\\222""#).unwrap(),
+            "title=\"→\"\t\\342\\206\\222"
+        );
+    }
+
+    #[test]
+    fn strip_git_quoting_preserves_raw_utf8() {
+        // With core.quotePath=false Git can still quote a backslash.
+        assert_eq!(
+            strip_git_quoting(r#""description=café\\n→""#).unwrap(),
+            r"description=café\n→"
+        );
+    }
+
+    #[test]
+    fn strip_git_quoting_rejects_invalid_bytes_and_escapes() {
+        for option in [
+            r#""title=\342""#,
+            r#""title=\34""#,
+            r#""title=\400""#,
+            r#""title=\000""#,
+        ] {
+            assert!(strip_git_quoting(option).is_err());
+        }
+    }
+
+    #[test]
     fn strip_git_quoting_no_quotes_unchanged() {
         assert_eq!(
-            strip_git_quoting("description=plain text"),
+            strip_git_quoting("description=plain text").unwrap(),
             "description=plain text"
         );
     }
@@ -1013,7 +1057,7 @@ mod tests {
         // User writes: description=line1\n\nline2
         // Git sends:   "description=line1\\n\\nline2"
         let git_quoted = r#""description=line1\\n\\nline2""#;
-        let unquoted = strip_git_quoting(git_quoted);
+        let unquoted = strip_git_quoting(git_quoted).unwrap();
         assert_eq!(unquoted, r"description=line1\n\nline2");
         let (key, value) = unquoted.split_once('=').unwrap();
         assert_eq!(key, "description");
@@ -1025,7 +1069,7 @@ mod tests {
         // User writes: description=keep \\n literal
         // Git sends:   "description=keep \\\\n literal"
         let git_quoted = r#""description=keep \\\\n literal""#;
-        let unquoted = strip_git_quoting(git_quoted);
+        let unquoted = strip_git_quoting(git_quoted).unwrap();
         assert_eq!(unquoted, r"description=keep \\n literal");
         let (_, value) = unquoted.split_once('=').unwrap();
         assert_eq!(decode_push_option_escapes(value), "keep \\n literal");

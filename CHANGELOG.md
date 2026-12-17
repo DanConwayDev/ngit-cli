@@ -21,6 +21,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the merge still counts merged target commits toward the ten-commit limit
   for non-interactive sends without `--force`.
 
+- PR titles and descriptions supplied with `git push -o title=…` and
+  `-o description=…` now preserve Unicode characters. Previously Git's
+  default quoting could turn `→` into `342206222`.
+
 - PR pushes keep the full branch name and refuse ambiguous updates, even
   with `--force`. A display alias, a possibly truncated 60-character tag,
   duplicate names or a closed or applied PR in the cache can block an

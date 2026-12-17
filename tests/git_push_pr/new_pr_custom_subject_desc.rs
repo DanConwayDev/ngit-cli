@@ -1,19 +1,6 @@
-//! Verifies that `-o title=` / `-o description=` push options override the PR
-//! event's `subject` tag and `content` field, and that `\n` (backslash + `n`)
-//! in the description value is decoded into actual newline characters before
-//! being stored in the event.
-//!
-//! ## What is being tested
-//!
-//! `git push -o 'title=bla' -o 'description=bla\n\ntest' origin pr/<branch>`
-//! routes through `git-remote-nostr`'s push-option parsing path
-//! (`main.rs : ["option", "push-option", …]`).  The raw option string
-//! `description=bla\n\ntest` (where `\n` is the literal two-byte sequence
-//! backslash + 'n') is passed to `decode_push_option_escapes`, which converts
-//! each `\n` sequence into a real U+000A newline character.  The resulting
-//! strings are handed to `generate_unsigned_pr_or_update_event` as
-//! `title_description_overide`, bypassing the default commit-message
-//! extraction path.
+//! Verify that Git-quoted Unicode survives in both PR push options.
+//! Git quotes each UTF-8 byte as an octal escape by default. The helper
+//! must undo that quoting before interpreting ngit's literal `\n` sequences.
 //!
 //! ## Arrangement
 //!
@@ -22,10 +9,8 @@
 //! 3. A fresh contributor clones and logs in as a new account.
 //! 4. Contributor checks out a `pr/feature` branch and makes two commits with
 //!    plain commit messages (not used for the PR title/description here).
-//! 5. Contributor runs: `git push -o title=bla -o 'description=bla\n\ntest' -u
-//!    origin pr/feature` (via [`Repo::nostr_push`] for timing safety; the `\n`
-//!    sequences in the description option string are literal backslash-n
-//!    characters that `decode_push_option_escapes` turns into real newlines).
+//! 5. Contributor pushes via [`Repo::nostr_push`] with custom title and
+//!    description options containing Unicode and literal backslash-n pairs.
 //! 6. [`capture_snapshot`] reads all observable side-effects into a
 //!    [`Snapshot`].  The harness then drops.
 //! 7. Each `#[rstest]` case asserts on a different slice of the snapshot.
@@ -42,11 +27,8 @@
 //! 8. PR event `c` tag equals the pushed tip OID.
 //! 9. PR event `a` tag encodes the correct 30617 coordinate.
 //! 10. A fresh nostr-URL clone lists the branch as `pr/feature(<8-hex>)`.
-//! 11. PR event `subject` tag equals `PR_TITLE` (the `-o title=` value), NOT
-//!     the first commit's summary — confirming the override path fired.
-//! 12. PR event `content` equals `PR_DESCRIPTION` with **real** newlines (i.e.
-//!     `bla` + LF + LF + `test`), confirming that `\n` sequences in the `-o
-//!     description=` value were decoded by `decode_push_option_escapes`.
+//! 11. PR event `subject` tag equals `PR_TITLE`, including the arrow.
+//! 12. PR event `content` equals `PR_DESCRIPTION` with real newlines.
 
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -66,15 +48,8 @@ const IDENTIFIER: &str = "git-push-pr-custom-subject-desc";
 /// Feature branch name; pushed as `pr/feature`.
 const BRANCH: &str = "feature";
 
-/// Title passed via `-o title=bla`.  The PR event's `subject` tag must equal
-/// this value (case 11), overriding the default commit-message extraction.
-const PR_TITLE: &str = "bla";
-
-/// Description passed via `-o description=bla\n\ntest` — but with the `\n`
-/// sequences decoded into real U+000A newline characters by
-/// `decode_push_option_escapes`.  The PR event's `content` field must equal
-/// this value (case 12).
-const PR_DESCRIPTION: &str = "bla\n\ntest";
+const PR_TITLE: &str = "A -> B → C";
+const PR_DESCRIPTION: &str = "café\n\n🦀";
 
 // ---------------------------------------------------------------------------
 // Snapshot — captured side-effects of one push with custom title/description
@@ -198,17 +173,13 @@ async fn capture_snapshot() -> Result<Snapshot> {
 
     // --- 5. Contributor: push with custom title and description --------------
     //
-    // `-o title=bla` sets the PR subject tag to "bla".
-    // `-o description=bla\n\ntest` passes the literal two-byte sequences `\n`
-    // which `decode_push_option_escapes` (main.rs) converts to real newlines,
-    // yielding "bla\n\ntest" (with actual U+000A characters) as the event
-    // content.  This is the code path under test.
+    // Git quotes the UTF-8 bytes and doubles the backslashes in the description.
     contributor
         .nostr_push([
             "-o",
-            "title=bla",
+            &format!("title={PR_TITLE}"),
             "-o",
-            r"description=bla\n\ntest",
+            r"description=café\n\n🦀",
             "-u",
             "origin",
             &format!("pr/{BRANCH}"),
@@ -520,13 +491,7 @@ async fn new_clone_lists_pr_feature_branch(#[future] snapshot: Arc<Snapshot>) ->
     Ok(())
 }
 
-/// Case 11: PR event `subject` tag equals `PR_TITLE` ("bla"), NOT the first
-/// commit's message.
-///
-/// When `-o title=bla` is provided, `generate_unsigned_pr_or_update_event`
-/// takes the `title_description_overide` branch (git_events.rs:493-494)
-/// instead of calling `get_commit_message_summary`.  This assertion confirms
-/// the override path fired correctly.
+/// Case 11: The subject preserves both the ASCII and Unicode arrows.
 #[rstest]
 #[tokio::test]
 async fn pr_event_subject_is_custom_title(#[future] snapshot: Arc<Snapshot>) -> Result<()> {
@@ -541,15 +506,7 @@ async fn pr_event_subject_is_custom_title(#[future] snapshot: Arc<Snapshot>) -> 
     Ok(())
 }
 
-/// Case 12: PR event `content` equals `PR_DESCRIPTION` with real newlines
-/// (`"bla\n\ntest"` where `\n` is U+000A).
-///
-/// The push option is passed as the raw string `description=bla\n\ntest`
-/// (literal backslash + 'n' sequences).  `decode_push_option_escapes`
-/// (git_remote_nostr/main.rs) converts each `\n` pair into a real newline
-/// character.  The resulting string is stored as the PR event content via
-/// `generate_unsigned_pr_or_update_event` (git_events.rs:501-502).  An
-/// incorrect value would indicate the escape-decoding or override path broke.
+/// Case 12: The description preserves Unicode and decodes real newlines.
 #[rstest]
 #[tokio::test]
 async fn pr_event_content_is_custom_description_with_real_newlines(
