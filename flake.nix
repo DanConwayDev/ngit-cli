@@ -27,8 +27,19 @@
         overlays = [ (import rust-overlay) ];
         packageSet = if system == "x86_64-darwin" then nixpkgs-intel-darwin else nixpkgs;
         pkgs = import packageSet { inherit system overlays; };
+        # git2 0.22 requires libgit2 2.0.x. Keep the override local to
+        # ngit until both nixpkgs pins supply a compatible version.
+        ngitLibgit2 = pkgs.libgit2.overrideAttrs {
+          version = "2.0.0";
+          src = pkgs.fetchFromGitHub {
+            owner = "libgit2";
+            repo = "libgit2";
+            tag = "v2.0.0";
+            hash = "sha256-LnQBAxITKT6aJsRVVaO1e1MOrKoTuOkFcl605bcCWoc=";
+          };
+        };
         ci = import ./.ngit/nix/workflows {
-          inherit pkgs;
+          inherit pkgs ngitLibgit2;
           src = self;
           craneLib = (crane.mkLib pkgs).overrideToolchain pkgs.rust-bin.stable.latest.default;
           ngit-grasp = ngit-grasp-pkg;
@@ -79,7 +90,7 @@
 
           buildInputs = [
             pkg-config # required by git2
-            libgit2 # Nix builds disable implicit vendoring
+            ngitLibgit2 # Nix builds disable implicit vendoring
             gitlint
             openssl
             dbus
@@ -120,7 +131,7 @@
           cargoLock.lockFile = ./Cargo.lock;
           buildInputs = [
             pkg-config # required by git2
-            libgit2 # Nix builds disable implicit vendoring
+            ngitLibgit2 # Nix builds disable implicit vendoring
             openssl
             dbus
           ];

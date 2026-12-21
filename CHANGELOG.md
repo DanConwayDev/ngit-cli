@@ -89,6 +89,12 @@ integration fixture.
 
 ### Changed
 
+- Upgrade to libgit2 2.0.0 and Rust git2 0.22.0. ngit can now read Git
+  branches stored in reftables. Pushes to servers that end their capability
+  list with `object-format=sha1` no longer need a retry through system Git.
+  Repositories still need SHA-1 object IDs.
+  On Windows, libgit2 no longer reads the legacy ProgramData config level.
+
 - Run integration tests against the ngit-grasp 3.2.0 release-preparation
   commit. Its dependency updates include the patched URL parser.
 

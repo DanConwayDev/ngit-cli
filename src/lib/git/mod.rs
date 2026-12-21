@@ -46,6 +46,7 @@ pub fn detach_from_inherited_repository(
     command
 }
 
+pub(crate) mod credentials;
 pub mod identify_ahead_behind;
 pub mod nostr_url;
 pub(crate) mod remote_helper;
@@ -73,14 +74,32 @@ impl Repo {
     pub fn discover() -> Result<Self> {
         let directory = current_dir()
             .context("couldn't read the current directory. Change to an existing directory.")?;
-        Ok(Self {
-            git_repo: git2::Repository::discover(&directory).with_context(|| format!("couldn't open a Git repository from {}.\nRun this command inside your repository.", directory.display()))?,
-        })
+        Self::from_repository(git2::Repository::discover(&directory).with_context(|| {
+            format!(
+                "couldn't open a Git repository from {}.\nRun this command inside your repository.",
+                directory.display()
+            )
+        })?)
     }
     pub fn from_path(path: &PathBuf) -> Result<Self> {
-        Ok(Self {
-            git_repo: git2::Repository::open(path).with_context(|| format!("couldn't open the Git repository at {}.\nCheck the path and access permissions.", path.display()))?,
-        })
+        Self::from_repository(git2::Repository::open(path).with_context(|| {
+            format!(
+                "couldn't open the Git repository at {}.\nCheck the path and access permissions.",
+                path.display()
+            )
+        })?)
+    }
+
+    fn from_repository(git_repo: git2::Repository) -> Result<Self> {
+        // NIP-34 commit IDs in ngit are 20 bytes. libgit2 2 can also open
+        // repositories whose IDs would be truncated by oid_to_sha1.
+        if git_repo.object_format() != git2::ObjectFormat::Sha1 {
+            bail!(
+                "Unsupported Git object format at {}. Use a SHA-1 repository with ngit.",
+                git_repo.path().display()
+            );
+        }
+        Ok(Self { git_repo })
     }
 
     /// Git remote helpers may be invoked from a working tree or a bare
@@ -346,7 +365,7 @@ impl RepoActions for Repo {
 
         // 2. any remote's recorded HEAD symref.
         if let Ok(remote_names) = self.git_repo.remotes() {
-            for remote in remote_names.iter().flatten().flatten() {
+            for remote in remote_names.iter().flatten() {
                 if let Ok(Some(name)) = self.get_remote_head_branch_name(remote) {
                     if exists(&name) {
                         return Ok(Some(name));
@@ -412,7 +431,7 @@ impl RepoActions for Repo {
         if let (Ok(remote_branches), Ok(remote_names)) =
             (self.get_remote_branch_names(), self.git_repo.remotes())
         {
-            for remote in remote_names.iter().flatten().flatten() {
+            for remote in remote_names.iter().flatten() {
                 let name = format!("{remote}/{branch}");
                 if remote_branches.contains(&name) {
                     branch_names.push(name);
@@ -530,7 +549,7 @@ impl RepoActions for Repo {
 
         for iter in local_branches {
             let branch = iter?.0;
-            if let Some(name) = branch.name()? {
+            if let Ok(name) = std::str::from_utf8(branch.name_bytes()?) {
                 branch_names.push(name.to_string());
             }
         }
@@ -547,7 +566,7 @@ impl RepoActions for Repo {
 
         for iter in remote_branches {
             let branch = iter?.0;
-            if let Some(name) = branch.name()? {
+            if let Ok(name) = std::str::from_utf8(branch.name_bytes()?) {
                 branch_names.push(name.to_string());
             }
         }
@@ -772,9 +791,9 @@ impl RepoActions for Repo {
         // config (or any other prefix override) does not affect the generated
         // patch. Patches must use standard a/b prefixes to be parseable by
         // git2::Diff::from_buffer when applying them.
-        options.diff_options().old_prefix("a/").new_prefix("b/");
+        options.diff_options().old_prefix("a/")?.new_prefix("b/")?;
         if let Some((n, total)) = series_count {
-            options.subject_prefix(format!("PATCH {n}/{total}"));
+            options.subject_prefix(format!("PATCH {n}/{total}"))?;
         }
         let patch = git2::Email::from_commit(&c, &mut options)
             .context(format!("failed to create patch from commit {}", commit))?;
@@ -1151,7 +1170,7 @@ impl RepoActions for Repo {
             .git_repo
             .revparse(starting_commits)
             .context("specified value not in a valid format")?;
-        if revspec.mode().is_no_single() {
+        if revspec.mode().is_single() {
             let (ahead, _) = self
                 .get_commits_ahead_behind(
                     &oid_to_sha1(
@@ -1209,7 +1228,9 @@ impl RepoActions for Repo {
         let upstream = branch.upstream();
         match upstream {
             Ok(upstream_branch) => {
-                let name = upstream_branch.name()?.map(|s| s.to_string());
+                let name = std::str::from_utf8(upstream_branch.name_bytes()?)
+                    .ok()
+                    .map(str::to_owned);
                 Ok(name)
             }
             Err(_) => Ok(None),
@@ -1299,12 +1320,7 @@ impl RepoActions for Repo {
     async fn get_first_nostr_remote_when_in_ngit_binary(
         &self,
     ) -> Result<Option<(String, NostrUrlDecoded)>> {
-        for remote_name in self
-            .git_repo
-            .remotes()?
-            .iter()
-            .filter_map(|r| r.ok().flatten())
-        {
+        for remote_name in self.git_repo.remotes()?.iter().flatten() {
             if let Ok(remote_url) = self.git_repo.find_remote(remote_name)?.url() {
                 if let Ok(nostr_url_decoded) =
                     NostrUrlDecoded::parse_and_resolve(remote_url, &Some(self)).await
@@ -1570,16 +1586,10 @@ pub fn get_git_config_item_system(item: &str) -> Result<Option<String>> {
         return Ok(config_entry_value(&open_config_file(&path)?, item));
     }
     let config = git2::Config::open_default().context("failed to open git config")?;
-    // Try system level first, then ProgramData (Windows equivalent)
-    for level in [git2::ConfigLevel::System, git2::ConfigLevel::ProgramData] {
-        if let Ok(level_config) = config.open_level(level) {
-            match level_config.get_entry(item) {
-                Ok(entry) => return Ok(entry.value().ok().map(str::to_string)),
-                Err(_) => continue,
-            }
-        }
-    }
-    Ok(None)
+    Ok(config
+        .open_level(git2::ConfigLevel::System)
+        .ok()
+        .and_then(|system| config_entry_value(&system, item)))
 }
 
 pub fn save_git_config_item(git_repo: &Option<&Repo>, item: &str, value: &str) -> Result<()> {
@@ -1746,6 +1756,38 @@ mod tests {
 
     use super::*;
     use crate::git::test_helpers::{GitTestRepo, generate_repo_ref_event, joe_signature};
+
+    #[test]
+    fn reads_branches_from_reftable() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let repo = git2::Repository::init_opts(
+            dir.path(),
+            git2::RepositoryInitOptions::new()
+                .ref_format(git2::RefFormat::Reftable)
+                .initial_head("main")?,
+        )?;
+        let sig = joe_signature();
+        let tree = repo.find_tree(repo.treebuilder(None)?.write()?)?;
+        let id = repo.commit(Some("HEAD"), &sig, &sig, "initial", &tree, &[])?;
+        let reopened = Repo::from_path(&dir.path().to_path_buf())?;
+        assert_eq!(reopened.get_local_branch_names()?, ["main"]);
+        assert_eq!(reopened.get_head_commit()?, oid_to_sha1(&id));
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_sha256_repositories_before_converting_commit_ids() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        git2::Repository::init_opts(
+            dir.path(),
+            git2::RepositoryInitOptions::new().object_format(git2::ObjectFormat::Sha256),
+        )?;
+        let err = Repo::from_path(&dir.path().to_path_buf())
+            .err()
+            .expect("unsupported repository");
+        assert!(err.to_string().contains("SHA-1"));
+        Ok(())
+    }
 
     #[test]
     fn commit_references_resolve_abbreviated_ids_and_reject_non_commits() -> Result<()> {

@@ -1348,7 +1348,7 @@ mod tests {
                 let git_repo = git2::Repository::init_opts(
                     &path,
                     RepositoryInitOptions::new()
-                        .initial_head(main_branch_name)
+                        .initial_head(main_branch_name)?
                         .mkpath(true),
                 )?;
                 git_repo.config()?.set_bool("diff.mnemonicPrefix", false)?;

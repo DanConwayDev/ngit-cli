@@ -487,13 +487,10 @@ fn config_alias_names(git_repo: &Option<&Repo>, scope: ConfigScope) -> Result<BT
         }
         ConfigScope::System => {
             let config = git2::Config::open_default().context("failed to open Git config")?;
-            let mut aliases = BTreeSet::new();
-            for level in [git2::ConfigLevel::System, git2::ConfigLevel::ProgramData] {
-                if let Ok(config) = config.open_level(level) {
-                    aliases.extend(alias_names_in_config(&config)?);
-                }
-            }
-            return Ok(aliases);
+            let Ok(system) = config.open_level(git2::ConfigLevel::System) else {
+                return Ok(BTreeSet::new());
+            };
+            system
         }
     };
     alias_names_in_config(&config)

@@ -1,13 +1,10 @@
 use std::{
     collections::HashSet,
-    path::PathBuf,
-    str::FromStr,
     sync::{Arc, Mutex},
     time::Instant,
 };
 
 use anyhow::{Context, Result, anyhow, bail};
-use auth_git2::GitAuthenticator;
 use git2::Progress;
 
 use crate::{
@@ -362,20 +359,6 @@ fn fetch_from_git_server_url(
     }
     let git_config = git_repo.config()?;
     let mut git_server_remote = git_repo.remote_anonymous(git_server_url)?;
-    let auth = {
-        if dont_authenticate {
-            GitAuthenticator::default()
-        } else if git_server_url.contains("git@") {
-            if let Some(ssh_key_file) = ssh_key_file {
-                GitAuthenticator::default()
-                    .add_ssh_key_from_file(PathBuf::from_str(ssh_key_file)?, None)
-            } else {
-                GitAuthenticator::default()
-            }
-        } else {
-            GitAuthenticator::default()
-        }
-    };
     let mut fetch_options = git2::FetchOptions::new();
     if let Some(proxy) = onion_proxy_options_for_url(git_server_url)? {
         fetch_options.proxy_options(proxy);
@@ -402,12 +385,16 @@ fn fetch_from_git_server_url(
     }
 
     if !dont_authenticate {
-        remote_callbacks.credentials(auth.credentials(&git_config));
+        remote_callbacks.credentials(crate::git::credentials::callback(
+            &git_config,
+            git_server_url,
+            ssh_key_file.map(String::as_str),
+        ));
     }
     fetch_options.remote_callbacks(remote_callbacks);
     let authorization = authorization_for_url(git_server_url);
     if let Some(header) = authorization.as_deref() {
-        fetch_options.custom_headers(&[header]);
+        fetch_options.custom_headers(&[header])?;
     }
 
     git_server_remote.download(refspecs, Some(&mut fetch_options))?;
@@ -645,7 +632,7 @@ mod tests {
         let git_repo = git2::Repository::init_opts(
             directory.path(),
             git2::RepositoryInitOptions::new()
-                .initial_head("main")
+                .initial_head("main")?
                 .external_template(false),
         )?;
         // Direct library calls run in the test process, outside the harness's
