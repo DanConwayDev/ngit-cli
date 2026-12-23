@@ -9,7 +9,8 @@
     };
     crane.url = "github:ipetkov/crane";
 
-    # Disabled until a25396d8 is resolved in ngit's released libgit2 dependency.
+    # Suspended. The fixture was disabled for a25396d8 under libgit2 1.9 and
+    # has not been re-tested since; Buzz has moved on from this pin.
     # Restore this input and add `buzz` to the outputs arguments when re-enabling
     # the packages and shell hook below. Keep the reviewed packaging pin.
     # buzz = {
@@ -68,7 +69,7 @@
           # exercises the resulting binary instead.
           doCheck = false;
         };
-        # Restore with the Buzz CI steps once a25396d8 is resolved.
+        # Restore with the Buzz CI steps once the fixture is revalidated.
         # buzz-test-packages = pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
         #   buzz.packages.${system}.buzz-server-binaries
         #   pkgs.postgresql_17
@@ -95,7 +96,7 @@
             openssl
             dbus
             ngit-grasp-pkg
-          ]; # Restore `++ buzz-test-packages` once a25396d8 is resolved.
+          ]; # Restore `++ buzz-test-packages` with the Buzz fixture.
           shellHook = ''
             # auto-install git hooks
             dot_git="$(git rev-parse --git-common-dir)"
@@ -109,7 +110,7 @@
             export NGIT_GRASP_BIN=${ngit-grasp-pkg}/bin/ngit-grasp
 
           '';
-          # Once a25396d8 is resolved, append this to shellHook:
+          # When the Buzz fixture is restored, append this to shellHook:
           # + lib.optionalString stdenv.hostPlatform.isLinux ''
           #   export BUZZ_RELAY_BIN=${buzz.packages.${system}.buzz-server-binaries}/bin/buzz-relay
           # ''

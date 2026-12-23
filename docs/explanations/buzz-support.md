@@ -5,9 +5,12 @@ partial.
 
 ## Integration-test target
 
-The Buzz Nix fixture and its explicit CI steps are temporarily commented out
-until advertisement issue `a25396d8` is resolved in ngit's released dependency
-chain. The test remains ignored by default; `nix develop` no longer supplies
+The Buzz Nix fixture and its explicit CI steps are suspended. They were
+commented out for issue `a25396d8`, a fetch-by-OID capability rejection under
+libgit2 1.9. ngit now uses libgit2 2.0, but the scenario has not been re-run
+against it, and Buzz has moved on from the pinned revision, so restoring
+coverage needs a new pin, re-testing and probably fixture changes. The test
+remains ignored by default; `nix develop` no longer supplies
 Buzz, PostgreSQL, Redis, or Garage for it. To restore coverage, uncomment the
 Buzz input, package list, shell export, and both CI steps, restore the `buzz`
 outputs argument and package-list append, and regenerate `flake.lock`.
