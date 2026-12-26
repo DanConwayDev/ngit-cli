@@ -109,7 +109,8 @@ async fn matching_remote_urls(
         .git_repo
         .remotes()?
         .iter()
-        .filter_map(|name| name.ok().flatten().map(str::to_string))
+        .flatten()
+        .map(str::to_string)
     {
         let remote = git_repo.git_repo.find_remote(&name)?;
         if let Ok(url) = remote.url() {

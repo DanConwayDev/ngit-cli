@@ -1,7 +1,5 @@
 use std::{
     collections::HashMap,
-    path::PathBuf,
-    str::FromStr,
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
@@ -10,7 +8,6 @@ use std::{
 };
 
 use anyhow::{Result, anyhow};
-use auth_git2::GitAuthenticator;
 use bitcoin_hashes::sha1::Hash as Sha1Hash;
 use futures::stream::{self, StreamExt};
 use indicatif::{MultiProgress, ProgressBar, ProgressState, ProgressStyle};
@@ -540,23 +537,13 @@ fn list_from_remote_url(
 
     let mut git_server_remote = git_repo.git_repo.remote_anonymous(git_server_remote_url)?;
     // authentication may be required
-    let auth = {
-        if dont_authenticate {
-            GitAuthenticator::default()
-        } else if git_server_remote_url.contains("git@") {
-            if let Some(ssh_key_file) = ssh_key_file {
-                GitAuthenticator::default()
-                    .add_ssh_key_from_file(PathBuf::from_str(ssh_key_file)?, None)
-            } else {
-                GitAuthenticator::default()
-            }
-        } else {
-            GitAuthenticator::default()
-        }
-    };
     let mut remote_callbacks = git2::RemoteCallbacks::new();
     if !dont_authenticate {
-        remote_callbacks.credentials(auth.credentials(&git_config));
+        remote_callbacks.credentials(crate::git::credentials::callback(
+            &git_config,
+            git_server_remote_url,
+            ssh_key_file.map(String::as_str),
+        ));
     }
     let mut fetch_options = git2::FetchOptions::new();
     fetch_options.remote_callbacks(remote_callbacks);
@@ -565,7 +552,7 @@ fn list_from_remote_url(
     }
     let authorization = authorization_for_url(git_server_remote_url);
     if let Some(header) = authorization.as_deref() {
-        fetch_options.custom_headers(&[header]);
+        fetch_options.custom_headers(&[header])?;
     }
     // `connect_auth` cannot carry the NIP-98 header. Use download to obtain
     // the advertisement, but exclude every ref and disable automatic tags:

@@ -122,7 +122,7 @@ impl GitTestRepo {
         let git_repo = git2::Repository::init_opts(
             &path,
             RepositoryInitOptions::new()
-                .initial_head(main_branch_name)
+                .initial_head(main_branch_name)?
                 .mkpath(true),
         )?;
         // Standardise diff prefix behaviour so user-level gitconfig can't

@@ -205,7 +205,8 @@ Three relay primitives:
   repository-scoped NIP-98 through ngit. The fixture is Linux-only and its
   integration test is ignored by the default Cargo test suite because it
   starts four external services. Its Nix fixture and explicit CI step are
-  temporarily commented out pending advertisement issue `a25396d8`. Once
+  suspended. They were disabled for issue `a25396d8` under libgit2 1.9 and
+  need revalidating against current Buzz and libgit2 2.0. Once
   restored, CI runs it explicitly with
   `cargo test --test private_buzz -- --ignored` inside `nix develop`, which
   supplies `BUZZ_RELAY_BIN` and the service binaries.

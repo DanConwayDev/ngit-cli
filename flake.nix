@@ -9,9 +9,11 @@
     };
     crane.url = "github:ipetkov/crane";
 
-    # Disabled until a25396d8 is resolved in ngit's released libgit2 dependency.
-    # Restore this input and add `buzz` to the outputs arguments when re-enabling
-    # the packages and shell hook below. Keep the reviewed packaging pin.
+    # Suspended. The fixture was disabled for a25396d8 under libgit2 1.9 and
+    # has not been re-tested since; Buzz has moved on from this pin.
+    # Review and pin a current buzz.nix revision before restoring the fixture.
+    # Re-enable this input, add `buzz` to the outputs arguments and restore
+    # the packages and shell hook below. See docs/explanations/buzz-support.md.
     # buzz = {
     #   url = "github:mulatta/buzz.nix/fc51e7947203fc8974fcea71cdea148a59d6d0e7";
     # };
@@ -27,8 +29,19 @@
         overlays = [ (import rust-overlay) ];
         packageSet = if system == "x86_64-darwin" then nixpkgs-intel-darwin else nixpkgs;
         pkgs = import packageSet { inherit system overlays; };
+        # git2 0.22 requires libgit2 2.0.x. Keep the override local to
+        # ngit until both nixpkgs pins supply a compatible version.
+        ngitLibgit2 = pkgs.libgit2.overrideAttrs {
+          version = "2.0.0";
+          src = pkgs.fetchFromGitHub {
+            owner = "libgit2";
+            repo = "libgit2";
+            tag = "v2.0.0";
+            hash = "sha256-LnQBAxITKT6aJsRVVaO1e1MOrKoTuOkFcl605bcCWoc=";
+          };
+        };
         ci = import ./.ngit/nix/workflows {
-          inherit pkgs;
+          inherit pkgs ngitLibgit2;
           src = self;
           craneLib = (crane.mkLib pkgs).overrideToolchain pkgs.rust-bin.stable.latest.default;
           ngit-grasp = ngit-grasp-pkg;
@@ -57,7 +70,7 @@
           # exercises the resulting binary instead.
           doCheck = false;
         };
-        # Restore with the Buzz CI steps once a25396d8 is resolved.
+        # Restore with the Buzz CI steps once the fixture is revalidated.
         # buzz-test-packages = pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
         #   buzz.packages.${system}.buzz-server-binaries
         #   pkgs.postgresql_17
@@ -79,12 +92,12 @@
 
           buildInputs = [
             pkg-config # required by git2
-            libgit2 # Nix builds disable implicit vendoring
+            ngitLibgit2 # Nix builds disable implicit vendoring
             gitlint
             openssl
             dbus
             ngit-grasp-pkg
-          ]; # Restore `++ buzz-test-packages` once a25396d8 is resolved.
+          ]; # Restore `++ buzz-test-packages` with the Buzz fixture.
           shellHook = ''
             # auto-install git hooks
             dot_git="$(git rev-parse --git-common-dir)"
@@ -98,7 +111,7 @@
             export NGIT_GRASP_BIN=${ngit-grasp-pkg}/bin/ngit-grasp
 
           '';
-          # Once a25396d8 is resolved, append this to shellHook:
+          # When the Buzz fixture is restored, append this to shellHook:
           # + lib.optionalString stdenv.hostPlatform.isLinux ''
           #   export BUZZ_RELAY_BIN=${buzz.packages.${system}.buzz-server-binaries}/bin/buzz-relay
           # ''
@@ -120,7 +133,7 @@
           cargoLock.lockFile = ./Cargo.lock;
           buildInputs = [
             pkg-config # required by git2
-            libgit2 # Nix builds disable implicit vendoring
+            ngitLibgit2 # Nix builds disable implicit vendoring
             openssl
             dbus
           ];

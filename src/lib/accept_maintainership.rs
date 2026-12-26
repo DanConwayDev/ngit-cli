@@ -409,7 +409,9 @@ fn check_git_server_ready(git_repo_path: &std::path::Path, git_server_url: &str)
     let mut fetch_options = git2::FetchOptions::new();
     let authorization = crate::git_http_auth::authorization_for_url(git_server_url);
     if let Some(header) = authorization.as_deref() {
-        fetch_options.custom_headers(&[header]);
+        if fetch_options.custom_headers(&[header]).is_err() {
+            return false;
+        }
     }
     match remote.download(&[] as &[&str], Some(&mut fetch_options)) {
         Ok(()) => {

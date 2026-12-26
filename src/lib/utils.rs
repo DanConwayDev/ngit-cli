@@ -63,7 +63,7 @@ pub fn get_remote_name_by_url(git_repo: &Repository, url: &str) -> Result<String
     let remotes = git_repo.remotes()?;
     remotes
         .iter()
-        .filter_map(|r| r.ok().flatten())
+        .flatten()
         .find(|name| {
             git_repo
                 .find_remote(name)
@@ -514,7 +514,7 @@ pub fn onion_proxy_options_for_url(url: &str) -> Result<Option<git2::ProxyOption
     let mut opts = git2::ProxyOptions::new();
     // `socks5h://` so DNS resolution happens at the proxy (mandatory for
     // `.onion` addresses, which the local resolver can't handle).
-    opts.url(&format!("socks5h://{addr}"));
+    opts.url(&format!("socks5h://{addr}"))?;
     Ok(Some(opts))
 }
 
@@ -523,8 +523,9 @@ pub fn onion_proxy_options_for_url(url: &str) -> Result<Option<git2::ProxyOption
 /// failed `GIT_ASSERT` checks, so this signals a libgit2 bug rather than a
 /// transport, server or authentication failure, and the operation may be
 /// worth retrying with the system git binary. For example, libgit2 1.9
-/// asserts while parsing a ref advertisement whose last capability is
-/// `object-format=...`, which tangled.org sends. Matched on the message
+/// asserted while parsing a ref advertisement whose last capability is
+/// `object-format=...`, which tangled.org sends; libgit2 2.0 parses it.
+/// Matched on the message
 /// because the git2 crate does not expose libgit2's `GIT_ERROR_INTERNAL`
 /// error class.
 pub fn is_libgit2_internal_error(error: &anyhow::Error) -> bool {

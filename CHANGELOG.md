@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Upgrade to libgit2 2.0.0 and Rust git2 0.22.0. ngit can now read Git
+  branches stored in reftables. Pushes to servers that end their capability
+  list with `object-format=sha1` no longer need a retry through system Git.
+  Repositories still need SHA-1 object IDs.
+  On Windows, libgit2 no longer reads the legacy ProgramData config level.
+
+- ngit now handles Git credential prompts directly, replacing `auth-git2`.
+  It strips trailing carriage returns and newlines from askpass responses.
+  Terminal prompts now include the repository URL or SSH key path on the
+  same line as the prompt.
+
 ### Fixed
 
 - After merging the target branch into a PR, a fast-forward update now

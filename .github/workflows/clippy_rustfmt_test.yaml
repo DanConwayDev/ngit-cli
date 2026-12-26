@@ -15,7 +15,7 @@ jobs:
       - run: nix develop --command cargo clippy
       - run: nix develop --command cargo fmt --all -- --check
       - run: nix develop --command cargo test --workspace
-      # Re-enable with the Buzz Nix fixture once a25396d8 is resolved.
+      # Re-enable with the Buzz Nix fixture once it is revalidated.
       # - name: Test pinned Buzz compatibility
       #   run: nix develop --command cargo test --test private_buzz -- --ignored
 

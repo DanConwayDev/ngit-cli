@@ -2977,9 +2977,6 @@ fn preserve_replaced_origin_remote(git_repo: &Repo, previous_url: &str) {
     }
     if let Ok(remotes) = git_repo.git_repo.remotes() {
         for name in remotes.iter().flatten() {
-            let Some(name) = name else {
-                continue;
-            };
             if name == "origin" {
                 continue;
             }

@@ -1,13 +1,10 @@
 use std::{
     collections::{HashMap, HashSet},
-    path::PathBuf,
-    str::FromStr,
     sync::{Arc, Mutex},
     time::Instant,
 };
 
 use anyhow::{Context, Result, anyhow};
-use auth_git2::GitAuthenticator;
 use bitcoin_hashes::sha1::Hash as Sha1Hash;
 use console::Term;
 use nostr::prelude::{
@@ -117,9 +114,10 @@ pub fn push_to_remote(
         )
         .or_else(|error| {
             // A libgit2 internal assertion means libgit2 itself cannot talk
-            // to this server (e.g. tangled.org's ref advertisement trips
-            // `GIT_ASSERT(eos)` in libgit2 1.9), not that the push was
-            // rejected, so retry the same URL with the system git binary.
+            // to this server, not that the push was rejected, so retry the
+            // same URL with the system git binary. libgit2 1.9 asserted on
+            // tangled.org's ref advertisement; 2.0 parses it, and no input
+            // is currently known to reach this path.
             if !is_libgit2_internal_error(&error) {
                 return Err(error);
             }
@@ -257,18 +255,6 @@ pub fn push_to_remote_url(
     }
     let git_config = git_repo.git_repo.config()?;
     let mut git_server_remote = git_repo.git_repo.remote_anonymous(git_server_url)?;
-    let auth = {
-        if git_server_url.contains("git@") {
-            if let Some(ssh_key_file) = ssh_key_file {
-                GitAuthenticator::default()
-                    .add_ssh_key_from_file(PathBuf::from_str(ssh_key_file)?, None)
-            } else {
-                GitAuthenticator::default()
-            }
-        } else {
-            GitAuthenticator::default()
-        }
-    };
     let mut push_options = git2::PushOptions::new();
     if let Some(proxy) = onion_proxy_options_for_url(git_server_url)? {
         push_options.proxy_options(proxy);
@@ -276,7 +262,11 @@ pub fn push_to_remote_url(
     let mut remote_callbacks = git2::RemoteCallbacks::new();
     let push_reporter = Arc::new(Mutex::new(PushReporter::new(term)));
 
-    remote_callbacks.credentials(auth.credentials(&git_config));
+    remote_callbacks.credentials(crate::git::credentials::callback(
+        &git_config,
+        git_server_url,
+        ssh_key_file.map(String::as_str),
+    ));
 
     remote_callbacks.push_update_reference({
         let push_reporter = Arc::clone(&push_reporter);
@@ -372,10 +362,10 @@ pub fn push_to_remote_url(
     push_options.remote_callbacks(remote_callbacks);
     let authorization = authorization_for_url(git_server_url);
     if let Some(header) = authorization.as_deref() {
-        push_options.custom_headers(&[header]);
+        push_options.custom_headers(&[header])?;
     }
     if !git_server_push_options.is_empty() {
-        push_options.remote_push_options(git_server_push_options);
+        push_options.remote_push_options(git_server_push_options)?;
     }
     git_server_remote.push(remote_refspecs, Some(&mut push_options))?;
     let _ = git_server_remote.disconnect();
@@ -2047,7 +2037,7 @@ mod tests {
         };
 
         const CHILD_TEST: &str = "NGIT_FALLBACK_FIXTURE_CHILD";
-        const TEST_NAME: &str = "push::tests::system_git_fallback::falls_back_to_system_git_when_libgit2_hits_an_internal_assertion";
+        const TEST_NAME: &str = "push::tests::system_git_fallback::pushes_without_retry_when_object_format_ends_the_advertisement";
 
         // Isolate the synchronous libgit2 call too: an async timeout cannot
         // cancel it. The child owns a separate process group on Unix, so the
@@ -2171,8 +2161,8 @@ mod tests {
                                 }
                             }
                             let repo = repo.clone();
-                            // The failed libgit2 session must not prevent the
-                            // fallback client from receiving its advertisement.
+                            // A stalled session must not prevent another
+                            // client from receiving its advertisement.
                             workers.push(thread::spawn(move || {
                                 if let Err(error) = serve_connection(stream, &repo) {
                                     eprintln!("fallback proxy connection: {error:#}");
@@ -2266,8 +2256,8 @@ mod tests {
 
         /// Reorder the capabilities of the first ref-advertisement pkt so
         /// `object-format=sha1` is the final byte of the pkt, as tangled.org
-        /// does. libgit2 1.9 fails `GIT_ASSERT(eos)` (smart_pkt.c `set_data`)
-        /// on such advertisements while git parses them fine.
+        /// does. libgit2 1.9 failed `GIT_ASSERT(eos)` (smart_pkt.c `set_data`)
+        /// on such advertisements; libgit2 2.0 and git parse them fine.
         fn rewrite_first_advertisement_pkt(payload: &[u8]) -> Result<Vec<u8>> {
             let nul = payload
                 .iter()
@@ -2314,8 +2304,7 @@ mod tests {
                     .arg(repo)
                     .stdin(Stdio::piped())
                     .stdout(Stdio::piped())
-                    // The libgit2 connection aborts mid-session by design, which
-                    // makes receive-pack print "the remote end hung up".
+                    // The stalled-client test closes sockets mid-session.
                     .stderr(Stdio::null())
                     .spawn()?,
             );
@@ -2387,7 +2376,7 @@ mod tests {
         }
 
         #[test]
-        fn falls_back_to_system_git_when_libgit2_hits_an_internal_assertion() -> Result<()> {
+        fn pushes_without_retry_when_object_format_ends_the_advertisement() -> Result<()> {
             if std::env::var(CHILD_TEST).as_deref() != Ok(TEST_NAME) {
                 return isolated_test(TEST_NAME, Duration::from_secs(60));
             }
@@ -2429,11 +2418,9 @@ mod tests {
 
             // `push_to_remote` reports per-ref entries only for rejections.
             assert!(updates.values().all(Option::is_none));
-            // The first connection is libgit2 failing on the advertisement;
-            // the push must have completed over a second, system-git
-            // connection. A single connection means libgit2 no longer
-            // asserts and this fallback deserves a rethink.
-            assert_eq!(proxy.connections.load(Ordering::SeqCst), 2);
+            // libgit2 2 parses the final capability without a trailing
+            // delimiter. No retry through system Git should be necessary.
+            assert_eq!(proxy.connections.load(Ordering::SeqCst), 1);
             let pushed = run(
                 temp.path(),
                 [

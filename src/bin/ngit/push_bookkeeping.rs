@@ -130,6 +130,7 @@ mod tests {
                 &dir,
                 RepositoryInitOptions::new()
                     .initial_head("main")
+                    .unwrap()
                     .mkpath(true),
             )
             .unwrap();
