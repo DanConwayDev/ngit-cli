@@ -11,8 +11,9 @@
 
     # Suspended. The fixture was disabled for a25396d8 under libgit2 1.9 and
     # has not been re-tested since; Buzz has moved on from this pin.
-    # Restore this input and add `buzz` to the outputs arguments when re-enabling
-    # the packages and shell hook below. Keep the reviewed packaging pin.
+    # Review and pin a current buzz.nix revision before restoring the fixture.
+    # Re-enable this input, add `buzz` to the outputs arguments and restore
+    # the packages and shell hook below. See docs/explanations/buzz-support.md.
     # buzz = {
     #   url = "github:mulatta/buzz.nix/fc51e7947203fc8974fcea71cdea148a59d6d0e7";
     # };
