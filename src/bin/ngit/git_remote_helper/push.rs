@@ -44,7 +44,7 @@ use nostr::prelude::{
     Event, EventBuilder, EventId, FromBech32, Kind, PublicKey, Tag,
     nip01::Nip01Tag,
     nip10::{Marker, Nip10Tag},
-    nip19::{Nip19, ToBech32},
+    nip19::Nip19,
     nip22::CommentTarget,
     nip34::Nip34Tag,
 };
@@ -1776,7 +1776,7 @@ async fn get_merged_status_events(
 
             let commit_events = proposal_events_for_merge(git_repo, repo_ref).await?;
             let mut merged_proposals_info =
-                get_merged_proposals_info(git_repo, &ahead, &commit_events).await?;
+                get_merged_proposals_info(git_repo, &ahead, &commit_events, repo_ref)?;
             merged_proposals_info.retain(|proposal_id, _| {
                 let explicit_target = pr_roots
                     .iter()
@@ -1886,7 +1886,7 @@ async fn get_issue_resolution_status_events(
         let (ahead, _) =
             git_repo.get_commits_ahead_behind(&tip_of_remote_branch, &tip_of_pushed_branch)?;
         let merged_proposals_info =
-            get_merged_proposals_info(git_repo, &ahead, &proposal_events).await?;
+            get_merged_proposals_info(git_repo, &ahead, &proposal_events, repo_ref)?;
 
         // Track all merge commits introduced by this push so each referenced
         // source commit can be attributed to the merge commit that actually
@@ -2385,110 +2385,90 @@ fn find_issue_resolution_proposal_id(
     }
 }
 
-async fn get_merged_proposals_info(
+struct MergeCandidate<'a> {
+    event: &'a Event,
+    proposal_id: EventId,
+    revision_id: Option<EventId>,
+}
+
+impl MergeCandidate<'_> {
+    fn matches_commit(&self, oid: &str) -> bool {
+        let key = if self.event.kind == Kind::GitPatch {
+            "commit"
+        } else {
+            "c"
+        };
+        self.event
+            .tags
+            .iter()
+            .any(|tag| matches!(tag.as_slice(), [name, value, ..] if name == key && value == oid))
+    }
+
+    fn record(
+        &self,
+        proposals: &mut MergedProposalsInfo,
+        commit: Sha1Hash,
+        kind: MergedPRCommitType,
+    ) {
+        let (revision, commits) = proposals
+            .entry(self.proposal_id)
+            .or_insert_with(|| (self.revision_id, HashMap::new()));
+        // Keep the first matching revision together as we walk newest first.
+        if *revision == self.revision_id {
+            commits.insert(commit, kind);
+        }
+    }
+}
+
+fn get_merged_proposals_info(
     git_repo: &Repo,
-    ahead: &Vec<Sha1Hash>,
-    available_patches_prs_pr_updates: &[Event],
+    ahead: &[Sha1Hash],
+    events: &[Event],
+    repo_ref: &RepoRef,
 ) -> Result<MergedProposalsInfo> {
-    let mut proposals: MergedProposalsInfo = HashMap::new();
+    let mut proposals = HashMap::new();
+    let candidates = authorized_merge_candidates(events, repo_ref);
 
     for commit_hash in ahead {
         let commit = git_repo.git_repo.find_commit(sha1_to_oid(commit_hash)?)?;
-        // three-way merge - just to set merge commit id as the merged branch commits
-        // are in ahead
         if commit.parent_count() > 1 {
             for parent in commit.parents() {
-                for event in available_patches_prs_pr_updates
-                    .iter()
-                    .filter(|e| {
-                        e.tags.iter().any(|t| {
-                            t.as_slice().len() > 1
-                                && (t.as_slice()[0].eq("commit") || t.as_slice()[0].eq("c"))
-                                && t.as_slice()[1].eq(&parent.id().to_string())
-                        })
-                    })
-                    .collect::<Vec<&Event>>()
-                {
-                    if let Ok((proposal_id, revision_id)) =
-                        get_proposal_and_revision_root_from_patch_or_pr_or_pr_update(
-                            git_repo, event,
-                        )
-                        .await
-                    {
-                        let (entry_revision_id, merged_patches) =
-                            proposals.entry(proposal_id).or_default();
-                        if entry_revision_id == &revision_id {
-                            merged_patches.insert(*commit_hash, MergedPRCommitType::MergeCommit);
-                        }
-                    }
+                let oid = parent.id().to_string();
+                for candidate in candidates.iter().filter(|c| c.matches_commit(&oid)) {
+                    candidate.record(
+                        &mut proposals,
+                        *commit_hash,
+                        MergedPRCommitType::MergeCommit,
+                    );
                 }
             }
         } else {
-            // three way merge or fast forward merge commits
-            // note: ahead included commits of three-way merged branches
-            let mut matching_patches_prs_pr_updates = available_patches_prs_pr_updates
-                .iter()
-                .filter(|e| {
-                    e.tags.iter().any(|t| {
-                        t.as_slice().len() > 1
-                            && (t.as_slice()[0].eq("commit") || t.as_slice()[0].eq("c"))
-                            && t.as_slice()[1].eq(&commit_hash.to_string())
-                    })
-                })
-                .collect::<Vec<&Event>>();
-            for patch_event in &matching_patches_prs_pr_updates {
-                if let Ok((proposal_id, revision_id)) =
-                    get_proposal_and_revision_root_from_patch_or_pr_or_pr_update(
-                        git_repo,
-                        patch_event,
-                    )
-                    .await
-                {
-                    let (entry_revision_id, merged_patches_pr_pr_updates) =
-                        proposals.entry(proposal_id).or_default();
-                    // ignore revisions without all the merged commits
-                    if entry_revision_id == &revision_id {
-                        merged_patches_pr_pr_updates.insert(
+            let oid = commit_hash.to_string();
+            let mut matched = false;
+            for candidate in candidates.iter().filter(|c| c.matches_commit(&oid)) {
+                matched = true;
+                candidate.record(
+                    &mut proposals,
+                    *commit_hash,
+                    MergedPRCommitType::PatchCommit {
+                        event_id: candidate.event.id,
+                    },
+                );
+            }
+            // Only an authorized exact match may suppress applied-patch detection.
+            if !matched {
+                let author = git_repo.get_commit_author(commit_hash)?;
+                for candidate in &candidates {
+                    if candidate.event.kind == Kind::GitPatch
+                        && get_patch_author(candidate.event).is_ok_and(|a| a == author)
+                    {
+                        candidate.record(
+                            &mut proposals,
                             *commit_hash,
-                            MergedPRCommitType::PatchCommit {
-                                event_id: patch_event.id,
+                            MergedPRCommitType::PatchApplied {
+                                event_id: candidate.event.id,
                             },
                         );
-                    }
-                }
-            }
-            // applied commits - this is done after so that merged revisions take priority
-            if matching_patches_prs_pr_updates.is_empty() {
-                let author = git_repo.get_commit_author(commit_hash)?;
-                matching_patches_prs_pr_updates = available_patches_prs_pr_updates
-                    .iter()
-                    .filter(|e| {
-                        if let Ok(patch_author) = get_patch_author(e) {
-                            patch_author == author
-                        } else {
-                            false
-                        }
-                    })
-                    .collect::<Vec<&Event>>();
-                for patch_event in matching_patches_prs_pr_updates {
-                    if let Ok((proposal_id, revision_id)) =
-                        get_proposal_and_revision_root_from_patch_or_pr_or_pr_update(
-                            git_repo,
-                            patch_event,
-                        )
-                        .await
-                    {
-                        let (entry_revision_id, merged_patches) =
-                            proposals.entry(proposal_id).or_default();
-                        // ignore revisions without all the applied commits
-                        if entry_revision_id == &revision_id {
-                            merged_patches.insert(
-                                *commit_hash,
-                                MergedPRCommitType::PatchApplied {
-                                    event_id: patch_event.id,
-                                },
-                            );
-                        }
                     }
                 }
             }
@@ -2711,72 +2691,84 @@ async fn create_merge_status(
     .await
 }
 
-async fn get_proposal_and_revision_root_from_patch_or_pr_or_pr_update(
-    git_repo: &Repo,
-    event: &Event,
-) -> Result<(EventId, Option<EventId>)> {
-    if event.kind.eq(&KIND_PULL_REQUEST) {
-        return Ok((event.id, None));
-    } else if event.kind.eq(&KIND_PULL_REQUEST_UPDATE) {
-        if let Some(root) = extract_pr_update_root(event) {
-            if let CommentTarget::Event {
-                id,
-                relay_hint: _,
-                pubkey_hint: _,
-                kind,
-            } = root
-            {
-                if let Some(kind) = kind {
-                    if !kind.eq(&KIND_PULL_REQUEST) {
-                        bail!(
-                            "pull request update {} root event is {} and not a pull request kind",
-                            { event.id.to_bech32()? },
-                            kind
-                        );
+/// Resolve references within one cache snapshot. A revision must not confer
+/// authority on its own signer or on the patches that follow it.
+fn authorized_merge_candidates<'a>(
+    events: &'a [Event],
+    repo_ref: &RepoRef,
+) -> Vec<MergeCandidate<'a>> {
+    let by_id: HashMap<_, _> = events.iter().map(|event| (event.id, event)).collect();
+    let maintainers = repo_ref.confirmed_maintainers();
+    let coordinates: HashSet<_> = repo_ref
+        .coordinates()
+        .into_iter()
+        .map(|c| c.coordinate.to_string())
+        .collect();
+    let in_repo = |root: &Event| {
+        root.tags.iter().any(|tag| {
+            matches!(tag.as_slice(), [key, value, ..] if key == "a" && coordinates.contains(value))
+        })
+    };
+    let reply = |event: &Event| {
+        let tag = event
+            .tags
+            .iter()
+            .find(|t| Nip10Tag::parse(t.as_slice()).is_ok_and(|n| n.is_reply()))?;
+        EventId::parse(tag.as_slice().get(1)?).ok()
+    };
+    events
+        .iter()
+        .filter_map(|event| {
+            let (root, revision) = match event.kind {
+                k if k == KIND_PULL_REQUEST => (event, None),
+                k if k == KIND_PULL_REQUEST_UPDATE => {
+                    let CommentTarget::Event { id, kind, .. } = extract_pr_update_root(event)?
+                    else {
+                        return None;
+                    };
+                    let root = *by_id.get(&id)?;
+                    if root.kind != KIND_PULL_REQUEST || kind.is_some_and(|k| k != root.kind) {
+                        return None;
                     }
+                    (root, None)
                 }
-                return Ok((id, None));
+                Kind::GitPatch => {
+                    let series = if git_events::event_is_patch_set_root(event)
+                        || git_events::event_is_revision_root(event)
+                    {
+                        event
+                    } else {
+                        let id = get_event_root(event).ok().or_else(|| reply(event))?;
+                        *by_id.get(&id)?
+                    };
+                    if series.kind != Kind::GitPatch {
+                        return None;
+                    }
+                    let (root, revision) = if git_events::event_is_revision_root(series) {
+                        (*by_id.get(&reply(series)?)?, Some(series))
+                    } else {
+                        (series, None)
+                    };
+                    if !git_events::event_is_patch_set_root(root)
+                        || git_events::event_is_revision_root(root)
+                    {
+                        return None;
+                    }
+                    (root, revision)
+                }
+                _ => return None,
+            };
+            let allowed = |e: &Event| e.pubkey == root.pubkey || maintainers.contains(&e.pubkey);
+            if !allowed(event) || revision.is_some_and(|r| !allowed(r)) || !in_repo(root) {
+                return None;
             }
-            bail!(
-                "pull request update {} root event is not a pull request event",
-                event.id.to_bech32()?
-            );
-        }
-        bail!(
-            "pull request update {} root event is not a pull request event",
-            { event.id.to_bech32()? }
-        );
-    }
-
-    let proposal_or_revision = get_proposal_or_revision_event(git_repo, event).await?;
-
-    if !proposal_or_revision.kind.eq(&Kind::GitPatch) {
-        bail!("thread root is not a git patch");
-    }
-
-    if proposal_or_revision.tags.iter().any(|t| {
-        t.as_slice().len() > 1
-            && ["revision-root", "root-revision"].contains(&t.as_slice()[1].as_str())
-    }) {
-        Ok((
-            EventId::parse(
-                &proposal_or_revision
-                    .tags
-                    .iter()
-                    .find(|t| Nip10Tag::parse(t.as_slice()).is_ok_and(|n| n.is_reply()))
-                    .ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "revision-root patch event {} missing reply tag",
-                            proposal_or_revision.id
-                        )
-                    })?
-                    .as_slice()[1],
-            )?,
-            Some(proposal_or_revision.id),
-        ))
-    } else {
-        Ok((proposal_or_revision.id, None))
-    }
+            Some(MergeCandidate {
+                event,
+                proposal_id: root.id,
+                revision_id: revision.map(|e| e.id),
+            })
+        })
+        .collect()
 }
 
 // Temporary patch: nip22::extract_root currently only supports kind-1111
@@ -2807,48 +2799,6 @@ fn extract_pr_update_root(event: &Event) -> Option<CommentTarget<'_>> {
         pubkey_hint: None,
         kind,
     })
-}
-
-async fn get_proposal_or_revision_event(git_repo: &Repo, event: &Event) -> Result<Event> {
-    if event
-        .tags
-        .iter()
-        .any(|t| t.as_slice().len() > 1 && t.as_slice()[1].eq("root"))
-    {
-        return Ok(event.clone());
-    }
-    let proposal_or_revision_id = EventId::parse(
-        &if let Some(t) = event
-            .tags
-            .iter()
-            .find(|t| Nip10Tag::parse(t.as_slice()).is_ok_and(|n| n.is_root()))
-        {
-            t.clone()
-        } else if let Some(t) = event
-            .tags
-            .iter()
-            .find(|t| Nip10Tag::parse(t.as_slice()).is_ok_and(|n| n.is_reply()))
-        {
-            t.clone()
-        } else {
-            Tag::event(event.id)
-        }
-        .as_slice()[1]
-            .clone(),
-    )?;
-    let cached = get_events_from_local_cache(
-        git_repo.get_path()?,
-        vec![nostr::prelude::Filter::default().id(proposal_or_revision_id)],
-    )
-    .await?;
-    cached
-        .first()
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "proposal or revision root event {proposal_or_revision_id} not found in local cache",
-            )
-        })
-        .cloned()
 }
 
 /// Delete the legacy tracking ref an old ngit version may have written
@@ -2983,9 +2933,161 @@ fn get_refspecs_from_push_batch(stdin: &Stdin, initial_refspec: &str) -> Result<
 
 #[cfg(test)]
 mod tests {
-    use nostr::nips::nip19::Nip19Event;
+    use nostr::nips::nip19::{Nip19Event, ToBech32};
 
     use super::*;
+
+    #[test]
+    fn only_authorized_proposal_events_can_supply_merge_evidence() -> Result<()> {
+        use nostr::prelude::{Keys, event::FinalizeEvent};
+
+        let (_dir, git, oid) = raw_commit_refspecs::repo_with_initial_commit()?;
+        let owner = Keys::generate();
+        let author = Keys::generate();
+        let invitee = Keys::generate();
+        let stranger = Keys::generate();
+        let announcement = EventBuilder::new(Kind::GitRepoAnnouncement, "")
+            .tags([
+                Tag::identifier("repo"),
+                Tag::parse(["M", &owner.public_key().to_hex()])?,
+                Tag::parse(["m", &invitee.public_key().to_hex()])?,
+            ])
+            .finalize(&owner)?;
+        let repo = RepoRef::try_from((announcement, None))?;
+        let address = Tag::parse(["a", &format!("30617:{}:repo", owner.public_key())])?;
+        let pr = EventBuilder::new(KIND_PULL_REQUEST, "PR")
+            .tags([address.clone()])
+            .finalize(&author)?;
+        let update = |keys: &Keys| {
+            EventBuilder::new(KIND_PULL_REQUEST_UPDATE, "")
+                .tags([
+                    Tag::parse(["E", &pr.id.to_hex()]).unwrap(),
+                    Tag::parse(["c", &oid.to_string()]).unwrap(),
+                ])
+                .finalize(keys)
+        };
+        let patch = EventBuilder::new(Kind::GitPatch, "patch")
+            .tags([
+                address,
+                Tag::hashtag("root"),
+                Tag::parse(["branch-name", "root-revision"])?,
+            ])
+            .finalize(&author)?;
+        let revision = |keys: &Keys, marker: &str| {
+            EventBuilder::new(Kind::GitPatch, "revision")
+                .tags([
+                    Tag::hashtag("root"),
+                    Tag::hashtag(marker),
+                    Tag::parse(["commit", &oid.to_string()]).unwrap(),
+                    Tag::parse(["e", &patch.id.to_hex(), "", "reply"]).unwrap(),
+                ])
+                .finalize(keys)
+        };
+        let child = |keys: &Keys, parent: &Event| {
+            EventBuilder::new(Kind::GitPatch, "child")
+                .tags([Tag::parse(["e", &parent.id.to_hex(), "", "root"]).unwrap()])
+                .finalize(keys)
+        };
+        let good = revision(&owner, "revision-root")?;
+        let bad = revision(&stranger, "root-revision")?;
+        let events = [
+            pr.clone(),
+            update(&author)?,
+            update(&owner)?,
+            update(&invitee)?,
+            update(&stranger)?,
+            patch.clone(),
+            good.clone(),
+            bad.clone(),
+            child(&author, &good)?,
+            child(&stranger, &good)?,
+            child(&author, &bad)?,
+            child(&stranger, &patch)?,
+        ];
+        let candidates = authorized_merge_candidates(&events, &repo);
+        assert_eq!(
+            candidates.iter().map(|c| c.event.id).collect::<Vec<_>>(),
+            [
+                pr.id,
+                events[1].id,
+                events[2].id,
+                patch.id,
+                good.id,
+                events[8].id
+            ]
+        );
+        for candidate in &candidates[4..] {
+            assert_eq!(candidate.proposal_id, patch.id);
+            assert_eq!(candidate.revision_id, Some(good.id));
+        }
+        assert!(authorized_merge_candidates(&events[1..5], &repo).is_empty());
+
+        // The pushed tip belongs to another PR. Neither the update nor the
+        // patch revision should cause an applied status for its target.
+        let landed = EventBuilder::new(KIND_PULL_REQUEST, "landed")
+            .tags([
+                Tag::parse(["a", &format!("30617:{}:repo", owner.public_key())])?,
+                Tag::parse(["c", &oid.to_string()])?,
+            ])
+            .finalize(&author)?;
+        let ahead = [Sha1Hash::from_str(&oid.to_string())?];
+        let batch = [pr, events[4].clone(), patch.clone(), bad, landed.clone()];
+        let merged = get_merged_proposals_info(&git, &ahead, &batch, &repo)?;
+        assert_eq!(merged.keys().copied().collect::<Vec<_>>(), [landed.id]);
+
+        // An authorized revision is recorded against the proposal it
+        // revises, together with the patch that carried the commit.
+        let merged =
+            get_merged_proposals_info(&git, &ahead, &[patch.clone(), good.clone()], &repo)?;
+        assert_eq!(merged.len(), 1);
+        let (revision, commits) = &merged[&patch.id];
+        assert_eq!(*revision, Some(good.id));
+        assert_eq!(
+            commits.get(&ahead[0]),
+            Some(&MergedPRCommitType::PatchCommit { event_id: good.id })
+        );
+
+        // A proposal for another repository is not matched, whoever signed it.
+        let foreign = EventBuilder::new(KIND_PULL_REQUEST, "foreign")
+            .tags([
+                Tag::parse(["a", &format!("30617:{}:other", owner.public_key())])?,
+                Tag::parse(["c", &oid.to_string()])?,
+            ])
+            .finalize(&author)?;
+        assert!(get_merged_proposals_info(&git, &ahead, &[foreign], &repo)?.is_empty());
+
+        // Without an exact match a patch is matched on its Git author. That
+        // fallback must also ignore a patch a stranger added to the series.
+        let mut author_tag = vec!["author".to_string()];
+        author_tag.extend(git.get_commit_author(&ahead[0])?);
+        let applied = |keys: &Keys| {
+            EventBuilder::new(Kind::GitPatch, "applied")
+                .tags([
+                    Tag::parse(["e", &patch.id.to_hex(), "", "root"]).unwrap(),
+                    Tag::parse(author_tag.clone()).unwrap(),
+                ])
+                .finalize(keys)
+        };
+        let hostile = applied(&stranger)?;
+        let genuine = applied(&author)?;
+        assert!(
+            get_merged_proposals_info(&git, &ahead, &[patch.clone(), hostile.clone()], &repo)?
+                .is_empty()
+        );
+        let merged = get_merged_proposals_info(
+            &git,
+            &ahead,
+            &[patch.clone(), hostile, genuine.clone()],
+            &repo,
+        )?;
+        assert_eq!(
+            merged[&patch.id].1.get(&ahead[0]),
+            Some(&MergedPRCommitType::PatchApplied {
+                event_id: genuine.id
+            })
+        );
+        Ok(())
+    }
 
     #[test]
     fn push_requires_an_unambiguous_branch_or_explicit_id() -> Result<()> {
@@ -3177,7 +3279,7 @@ mod tests {
     mod raw_commit_refspecs {
         use super::*;
 
-        fn repo_with_initial_commit() -> Result<(tempfile::TempDir, Repo, git2::Oid)> {
+        pub(super) fn repo_with_initial_commit() -> Result<(tempfile::TempDir, Repo, git2::Oid)> {
             let dir = tempfile::tempdir()?;
             let git_repo = Repository::init(dir.path())?;
             let commit_oid = {

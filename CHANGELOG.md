@@ -9,11 +9,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- When pushing, count PR updates and patch revisions toward an applied status
+  only when the original author or a confirmed maintainer signed them. An
+  unrelated signer could cause another proposal to be marked applied
+  (reported by jozanek).
+
 - An invitation alone no longer allows someone to supply code for another
   author’s proposal. PR updates and patch revisions are read only from the
   original author and confirmed maintainers (reported by jozanek).
 
 ### Fixed
+
+- Pushing a merged patch revision now records that revision and its patches
+  in the applied status. The status previously named no commits.
 
 - Recognize the patch `root`, `revision-root` and `cover-letter` markers
   only in `t` tags. The same value in another tag, such as a branch name,
