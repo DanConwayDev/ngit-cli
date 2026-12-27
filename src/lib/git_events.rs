@@ -173,20 +173,19 @@ pub const KIND_LABEL: Kind = Kind::Custom(1985);
 /// event is displayed (replaceable semantics with hex-id tiebreak).
 pub const KIND_COVER_NOTE: Kind = Kind::Custom(1624);
 
+/// Proposal markers are hashtags. A value in any other tag is not a marker.
+fn has_hashtag(event: &Event, values: &[&str]) -> bool {
+    event.tags.iter().any(|t| {
+        matches!(t.as_slice(), [name, value, ..] if name == "t" && values.contains(&value.as_str()))
+    })
+}
+
 pub fn event_is_patch_set_root(event: &Event) -> bool {
-    event.kind.eq(&Kind::GitPatch)
-        && event
-            .tags
-            .iter()
-            .any(|t| t.as_slice().len() > 1 && t.as_slice()[1].eq("root"))
+    event.kind.eq(&Kind::GitPatch) && has_hashtag(event, &["root"])
 }
 
 pub fn event_is_revision_root(event: &Event) -> bool {
-    (event.kind.eq(&Kind::GitPatch)
-        && event.tags.iter().any(|t| {
-            t.as_slice().len() > 1
-                && ["revision-root", "root-revision"].contains(&t.as_slice()[1].as_str())
-        }))
+    (event.kind.eq(&Kind::GitPatch) && has_hashtag(event, &["revision-root", "root-revision"]))
         || (event.kind.eq(&KIND_PULL_REQUEST)
             && event
                 .tags
@@ -899,15 +898,7 @@ pub fn event_is_cover_letter(event: &nostr::prelude::Event) -> bool {
     // TODO: look for Subject:[ PATCH 0/n ] but watch out for:
     //   [PATCH v1 0/n ] or
     //   [PATCH subsystem v2 0/n ]
-    event.kind.eq(&Kind::GitPatch)
-        && event
-            .tags
-            .iter()
-            .any(|t| t.as_slice().len() > 1 && t.as_slice()[1].eq("root"))
-        && event
-            .tags
-            .iter()
-            .any(|t| t.as_slice().len() > 1 && t.as_slice()[1].eq("cover-letter"))
+    event_is_patch_set_root(event) && has_hashtag(event, &["cover-letter"])
 }
 
 pub fn commit_msg_from_patch(patch: &nostr::prelude::Event) -> Result<String> {
@@ -1429,6 +1420,44 @@ mod tests {
                 .any(|tag| tag.as_slice() == ["b", "release/2.x"])
         );
         assert!(tags.iter().all(|tag| tag.kind() != "s"));
+        Ok(())
+    }
+
+    #[test]
+    fn proposal_markers_are_read_only_from_hashtags() -> Result<()> {
+        let keys = nostr::prelude::Keys::generate();
+        let patch = |tags: Vec<Tag>| {
+            EventBuilder::new(Kind::GitPatch, "")
+                .tags(tags)
+                .finalize(&keys)
+        };
+
+        let marked = patch(vec![
+            Tag::hashtag("root"),
+            Tag::hashtag("root-revision"),
+            Tag::hashtag("cover-letter"),
+        ])?;
+        assert!(event_is_patch_set_root(&marked));
+        assert!(event_is_revision_root(&marked));
+        assert!(event_is_cover_letter(&marked));
+        assert!(event_is_revision_root(&patch(vec![Tag::hashtag(
+            "revision-root"
+        )])?));
+
+        // The same values under another tag name describe something else.
+        let unmarked = patch(vec![
+            Tag::parse(["branch-name", "root"])?,
+            Tag::parse(["description", "revision-root"])?,
+            Tag::parse(["alt", "cover-letter"])?,
+        ])?;
+        assert!(!event_is_patch_set_root(&unmarked));
+        assert!(!event_is_revision_root(&unmarked));
+        assert!(!event_is_cover_letter(&unmarked));
+
+        // A cover letter is still a series root.
+        assert!(!event_is_cover_letter(&patch(vec![Tag::hashtag(
+            "cover-letter"
+        )])?));
         Ok(())
     }
 

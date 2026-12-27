@@ -13,6 +13,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   author’s proposal. PR updates and patch revisions are read only from the
   original author and confirmed maintainers (reported by jozanek).
 
+### Fixed
+
+- Recognize the patch `root`, `revision-root` and `cover-letter` markers
+  only in `t` tags. The same value in another tag, such as a branch name,
+  no longer changes how a patch is threaded.
+
 ### Changed
 
 - Upgrade to libgit2 2.0.0 and Rust git2 0.22.0. ngit can now read Git
