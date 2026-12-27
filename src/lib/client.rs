@@ -5722,7 +5722,7 @@ pub async fn get_all_proposal_patch_pr_pr_update_events_from_cache(
     .await?;
 
     let permissioned_users: HashSet<PublicKey> = [
-        repo_ref.maintainers.clone(),
+        repo_ref.confirmed_maintainers(),
         vec![
             commit_events
                 .iter()

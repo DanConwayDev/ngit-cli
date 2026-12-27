@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- An invitation alone no longer allows someone to supply code for another
+  author’s proposal. PR updates and patch revisions are read only from the
+  original author and confirmed maintainers (reported by jozanek).
+
 ### Changed
 
 - Upgrade to libgit2 2.0.0 and Rust git2 0.22.0. ngit can now read Git
