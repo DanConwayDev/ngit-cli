@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- Ignore profile names when scanning merge messages for issue resolutions,
+  and keep a name that contains a line break or an issue directive out of
+  the merge message. A contributor's display name could make a maintainer
+  resolve an issue on push (reported by jozanek).
+
 - When pushing, count PR updates and patch revisions toward an applied status
   only when the original author or a confirmed maintainer signed them. An
   unrelated signer could cause another proposal to be marked applied

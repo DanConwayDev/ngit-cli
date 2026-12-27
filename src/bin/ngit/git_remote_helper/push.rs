@@ -2177,7 +2177,8 @@ fn extract_issue_resolution_mentions(commit_message: &str) -> Vec<IssueResolutio
 
     for line in commit_message.lines() {
         let trimmed_line = line.trim();
-        if trimmed_line.is_empty() {
+        // PR-Author carries a mutable profile name, never a directive.
+        if trimmed_line.is_empty() || trimmed_line.starts_with("PR-Author:") {
             continue;
         }
 
@@ -2199,6 +2200,15 @@ fn extract_issue_resolution_mentions(commit_message: &str) -> Vec<IssueResolutio
     }
 
     mentions
+}
+
+/// Keep directives out of profile attribution even for older push clients.
+pub(crate) fn contains_issue_directive(text: &str) -> bool {
+    let words: Vec<_> = text.split_whitespace().collect();
+    words.iter().enumerate().any(|(i, word)| {
+        normalized_resolution_verb(word).is_some()
+            && !parse_issue_reference_tokens(&words[i + 1..]).is_empty()
+    })
 }
 
 fn normalized_resolution_verb(word: &str) -> Option<String> {
@@ -3553,6 +3563,15 @@ mod tests {
 
     mod issue_resolution_mentions {
         use super::*;
+
+        #[test]
+        fn ignores_profile_attribution_but_keeps_cover_note_directives() {
+            let mentions = extract_issue_resolution_mentions(
+                "Merge #12345678: title\n\nPR-Author: Fixes #1a2b3c4d\nnostr:npub\n\nCoverNote:\n\nCloses #0afd5344",
+            );
+            assert_eq!(mentions.len(), 1);
+            assert_eq!(mentions[0].phrase, "Closes #0afd5344");
+        }
 
         #[test]
         fn parses_implement_with_shorthand_issue_reference() {

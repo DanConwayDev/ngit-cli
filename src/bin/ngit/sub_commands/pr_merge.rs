@@ -1349,10 +1349,20 @@ async fn author_trailer(author: &PublicKey, git_repo_path: &std::path::Path) -> 
 
     let display_name = extract_user_metadata(author, &metadata_events)
         .ok()
-        .map(|m| m.name.trim().to_string())
-        .filter(|name| !name.is_empty() && *name != npub);
+        .map(|m| m.name);
+    format_author_trailer(&npub, display_name.as_deref())
+}
 
-    let label = match display_name {
+fn format_author_trailer(npub: &str, display_name: Option<&str>) -> String {
+    // The scanner ignores only the attribution line. Never let profile
+    // metadata create a new line in the commit message.
+    let name = display_name.map(str::trim).filter(|name| {
+        !name.is_empty()
+            && *name != npub
+            && !name.contains(['\r', '\n', '\0'])
+            && !crate::git_remote_helper::push::contains_issue_directive(name)
+    });
+    let label = match name {
         Some(name) => format!("\n\nPR-Author: {name}"),
         None => "\n\nPR-Author:".to_string(),
     };
@@ -1373,7 +1383,26 @@ fn event_id_to_nevent(event_id: EventId, relay: Option<&RelayUrl>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::build_subject;
+    use super::{build_subject, format_author_trailer};
+
+    #[test]
+    fn profile_attribution_is_confined_to_one_line() {
+        for name in [
+            "Fixes #1a2b3c4d",
+            "A\nFixes #12345678",
+            "A\r\nCloses #12345678",
+            "A\0B",
+        ] {
+            assert_eq!(
+                format_author_trailer("npub", Some(name)),
+                "\n\nPR-Author:\nnostr:npub"
+            );
+        }
+        assert_eq!(
+            format_author_trailer("npub", Some("Alice")),
+            "\n\nPR-Author: Alice\nnostr:npub"
+        );
+    }
 
     const ID: &str = "e2df2001abcdef0123456789abcdef0123456789abcdef0123456789abcdef01";
 
