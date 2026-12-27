@@ -23,6 +23,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Pushing a merged patch revision now records that revision and its patches
   in the applied status. The status previously named no commits.
 
+- When a pushed commit belongs to several revisions of a patch proposal, the
+  applied status names the revision that ends at that commit, or else the
+  newest, regardless of the order events were cached in.
+
 - Recognize the patch `root`, `revision-root` and `cover-letter` markers
   only in `t` tags. The same value in another tag, such as a branch name,
   no longer changes how a patch is threaded.

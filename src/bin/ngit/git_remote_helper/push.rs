@@ -41,7 +41,7 @@ use ngit::{
     },
 };
 use nostr::prelude::{
-    Event, EventBuilder, EventId, FromBech32, Kind, PublicKey, Tag,
+    Event, EventBuilder, EventId, FromBech32, Kind, PublicKey, Tag, Timestamp,
     nip01::Nip01Tag,
     nip10::{Marker, Nip10Tag},
     nip19::Nip19,
@@ -2389,9 +2389,27 @@ struct MergeCandidate<'a> {
     event: &'a Event,
     proposal_id: EventId,
     revision_id: Option<EventId>,
+    revision_created_at: Option<Timestamp>,
 }
 
+/// The series a candidate belongs to and the parent of one of its patches.
+type SeriesParent = (EventId, Option<EventId>, String);
+
 impl MergeCandidate<'_> {
+    fn series_parent(&self) -> Option<SeriesParent> {
+        let parent = tag_value(self.event, "parent-commit").ok()?;
+        Some((self.proposal_id, self.revision_id, parent))
+    }
+
+    /// Whether no later patch in the same series builds on this one. A PR or
+    /// PR update names a tip, so it always ends its series.
+    fn ends_series(&self, parents: &HashSet<SeriesParent>) -> bool {
+        self.event.kind != Kind::GitPatch
+            || tag_value(self.event, "commit").map_or(true, |commit| {
+                !parents.contains(&(self.proposal_id, self.revision_id, commit))
+            })
+    }
+
     fn matches_commit(&self, oid: &str) -> bool {
         let key = if self.event.kind == Kind::GitPatch {
             "commit"
@@ -2427,7 +2445,23 @@ fn get_merged_proposals_info(
     repo_ref: &RepoRef,
 ) -> Result<MergedProposalsInfo> {
     let mut proposals = HashMap::new();
-    let candidates = authorized_merge_candidates(events, repo_ref);
+    let mut candidates = authorized_merge_candidates(events, repo_ref);
+    // A commit can belong to a series and to its revisions, and the first
+    // match decides which one a status names. Prefer the series that ends at
+    // the commit, since a longer one did not land in full. Then prefer the
+    // newest, with the lower id winning a tie, whatever order the cache
+    // returned the events in.
+    let parents: HashSet<_> = candidates
+        .iter()
+        .filter_map(MergeCandidate::series_parent)
+        .collect();
+    candidates.sort_by_key(|c| {
+        std::cmp::Reverse((
+            c.ends_series(&parents),
+            c.revision_created_at,
+            c.revision_id.map(std::cmp::Reverse),
+        ))
+    });
 
     for commit_hash in ahead {
         let commit = git_repo.git_repo.find_commit(sha1_to_oid(commit_hash)?)?;
@@ -2766,6 +2800,7 @@ fn authorized_merge_candidates<'a>(
                 event,
                 proposal_id: root.id,
                 revision_id: revision.map(|e| e.id),
+                revision_created_at: revision.map(|e| e.created_at),
             })
         })
         .collect()
@@ -3086,6 +3121,80 @@ mod tests {
                 event_id: genuine.id
             })
         );
+        Ok(())
+    }
+
+    #[test]
+    fn shared_commit_is_credited_to_one_revision_in_any_event_order() -> Result<()> {
+        use nostr::prelude::{Keys, event::FinalizeEvent};
+
+        let (_dir, git, oid) = raw_commit_refspecs::repo_with_initial_commit()?;
+        let author = Keys::generate();
+        let announcement = EventBuilder::new(Kind::GitRepoAnnouncement, "")
+            .tags([Tag::identifier("repo")])
+            .finalize(&author)?;
+        let repo = RepoRef::try_from((announcement, None))?;
+        let commit = Tag::parse(["commit", &oid.to_string()])?;
+        let patch = EventBuilder::new(Kind::GitPatch, "patch")
+            .tags([
+                Tag::parse(["a", &format!("30617:{}:repo", author.public_key())])?,
+                Tag::hashtag("root"),
+                commit.clone(),
+            ])
+            .custom_created_at(Timestamp::from(1_000))
+            .finalize(&author)?;
+        let revision = |created_at: u64| {
+            EventBuilder::new(Kind::GitPatch, "revision")
+                .tags([
+                    Tag::hashtag("root"),
+                    Tag::hashtag("root-revision"),
+                    commit.clone(),
+                    Tag::parse(["e", &patch.id.to_hex(), "", "reply"]).unwrap(),
+                ])
+                .custom_created_at(Timestamp::from(created_at))
+                .finalize(&author)
+        };
+        let older = revision(2_000)?;
+        let newer = revision(3_000)?;
+        // The newest revision continues past the pushed commit.
+        let longest = revision(4_000)?;
+        let unmerged = EventBuilder::new(Kind::GitPatch, "unmerged")
+            .tags([
+                Tag::parse(["e", &longest.id.to_hex(), "", "root"])?,
+                Tag::parse(["commit", &"f".repeat(40)])?,
+                Tag::parse(["parent-commit", &oid.to_string()])?,
+            ])
+            .custom_created_at(Timestamp::from(4_000))
+            .finalize(&author)?;
+        let ahead = [Sha1Hash::from_str(&oid.to_string())?];
+
+        let credited = |events: &[Event]| -> Result<Option<EventId>> {
+            let merged = get_merged_proposals_info(&git, &ahead, events, &repo)?;
+            assert_eq!(merged.len(), 1);
+            let (revision, commits) = &merged[&patch.id];
+            let event_id = revision.unwrap_or(patch.id);
+            assert_eq!(
+                commits.get(&ahead[0]),
+                Some(&MergedPRCommitType::PatchCommit { event_id })
+            );
+            Ok(*revision)
+        };
+        let all = [patch.clone(), older, newer.clone(), longest, unmerged];
+        for rotation in 0..all.len() {
+            for reversed in [false, true] {
+                let mut events = all.to_vec();
+                events.rotate_left(rotation);
+                if reversed {
+                    events.reverse();
+                }
+                // Every series ends at the pushed commit except the longest.
+                assert_eq!(credited(&events)?, Some(newer.id));
+                // Without the complete revisions only the original landed in
+                // full.
+                events.retain(|e| e.content != "revision" || e.id == all[3].id);
+                assert_eq!(credited(&events)?, None);
+            }
+        }
         Ok(())
     }
 
