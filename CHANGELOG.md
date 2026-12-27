@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.3.1] - 2026-12-27
+
+This security update checks who signed PR updates and patch revisions before
+using them to determine which proposals a push applied. It also prevents
+profile names from closing issues, fixes PR updates after a merge and
+restores remote signing through relays that require authentication.
+
 ### Security
 
 - Ignore profile names when scanning merge messages for issue resolutions,
@@ -31,19 +38,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   author’s proposal. PR updates and patch revisions are read only from the
   original author and confirmed maintainers (reported by jozanek).
 
-### Fixed
-
-- Pushing a merged patch revision now records that revision and its patches
-  in the applied status. The status previously named no commits.
-
-- When a pushed commit belongs to several revisions of a patch proposal, the
-  applied status names the revision that ends at that commit, or else the
-  newest, regardless of the order events were cached in.
-
-- Recognize the patch `root`, `revision-root` and `cover-letter` markers
-  only in `t` tags. The same value in another tag, such as a branch name,
-  no longer changes how a patch is threaded.
-
 ### Changed
 
 - Upgrade to libgit2 2.0.0 and Rust git2 0.22.0. ngit can now read Git
@@ -58,6 +52,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   same line as the prompt.
 
 ### Fixed
+
+- Pushing a merged patch revision now records that revision and its patches
+  in the applied status. The status previously named no commits.
+
+- When a pushed commit belongs to several revisions of a patch proposal, the
+  applied status names the revision that ends at that commit, or else the
+  newest, regardless of the order events were cached in.
+
+- Recognize the patch `root`, `revision-root` and `cover-letter` markers
+  only in `t` tags. The same value in another tag, such as a branch name,
+  no longer changes how a patch is threaded.
 
 - After merging the target branch into a PR, a fast-forward update now
   records the new common ancestor in `merge-base`. Both `git push` and
