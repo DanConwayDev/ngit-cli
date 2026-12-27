@@ -1346,8 +1346,12 @@ pub fn get_status(
             Kind::GitStatusOpen
         }
     };
+    // Only the signers whose revisions are read into the patch's history may
+    // upgrade it. Anyone else's PR naming the patch does not speak for it.
+    let confirmed_maintainers = repo_ref.confirmed_maintainers();
     let is_proposal_pr_revision_of_patch = |proposal: &Event, patch: &Event| {
         proposal.kind.eq(&KIND_PULL_REQUEST)
+            && (proposal.pubkey == patch.pubkey || confirmed_maintainers.contains(&proposal.pubkey))
             && proposal.tags.clone().into_iter().any(|t| {
                 t.as_slice().len() > 1
                     && t.as_slice()[0].eq("e")
@@ -1904,6 +1908,42 @@ mod tests {
             assert_eq!(
                 get_status(&proposal, &repo_ref, &[status], &[]),
                 Kind::GitStatusClosed
+            );
+        }
+
+        #[test]
+        fn closed_patch_follows_only_an_authorized_pr_upgrade() {
+            let (repo_ref, _) = repo_with_moderator(true);
+            let author = Keys::generate();
+            let patch = EventBuilder::new(Kind::GitPatch, "")
+                .tags([Tag::hashtag("root")])
+                .finalize(&author)
+                .unwrap();
+            let closed = status_closed_by(&author, &patch);
+            let upgrade_by = |keys: &Keys| {
+                EventBuilder::new(KIND_PULL_REQUEST, "")
+                    .tags([Tag::parse(["e", &patch.id.to_string()]).unwrap()])
+                    .finalize(keys)
+                    .unwrap()
+            };
+
+            // A PR without a status is open, so a stranger naming the patch
+            // would otherwise reopen it.
+            let hostile = upgrade_by(&Keys::generate());
+            assert_eq!(
+                get_status(
+                    &patch,
+                    &repo_ref,
+                    std::slice::from_ref(&closed),
+                    std::slice::from_ref(&hostile)
+                ),
+                Kind::GitStatusClosed
+            );
+
+            let genuine = upgrade_by(&author);
+            assert_eq!(
+                get_status(&patch, &repo_ref, &[closed], &[hostile, genuine]),
+                Kind::GitStatusOpen
             );
         }
 

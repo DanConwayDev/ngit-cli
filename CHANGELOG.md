@@ -14,6 +14,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the merge message. A contributor's display name could make a maintainer
   resolve an issue on push (reported by jozanek).
 
+- A closed patch proposal now takes the status of a PR that replaces it only
+  when the patch author or a confirmed maintainer signed that PR. Any PR
+  naming the patch could previously make it appear open again.
+
 - When pushing, count PR updates and patch revisions toward an applied status
   only when the original author or a confirmed maintainer signed them. An
   unrelated signer could cause another proposal to be marked applied
