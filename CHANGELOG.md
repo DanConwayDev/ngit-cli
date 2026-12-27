@@ -18,6 +18,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   when the patch author or a confirmed maintainer signed that PR. Any PR
   naming the patch could previously make it appear open again.
 
+- A proposal that cannot be read no longer stops a push from publishing the
+  applied statuses of the other proposals it merged. Anyone could publish
+  such a proposal claiming a commit that was about to land.
+
 - When pushing, count PR updates and patch revisions toward an applied status
   only when the original author or a confirmed maintainer signed them. An
   unrelated signer could cause another proposal to be marked applied

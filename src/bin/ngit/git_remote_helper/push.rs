@@ -2581,8 +2581,7 @@ async fn create_merge_events(
                 term,
                 format!(
                     "applied commits from proposal: create nostr proposal status event for {}",
-                    event_to_cover_letter(&proposal)?
-                        .get_branch_name_with_pr_prefix_and_shorthand_id()?,
+                    proposal_progress_name(&proposal),
                 )
                 .as_str(),
             )?;
@@ -2591,8 +2590,7 @@ async fn create_merge_events(
                 term,
                 format!(
                     "fast-forward merge: create nostr proposal status event for {}",
-                    event_to_cover_letter(&proposal)?
-                        .get_branch_name_with_pr_prefix_and_shorthand_id()?,
+                    proposal_progress_name(&proposal),
                 )
                 .as_str(),
             )?;
@@ -2639,6 +2637,14 @@ async fn create_merge_events(
         );
     }
     Ok(events)
+}
+
+/// Name a proposal in a progress line. Anyone can publish a proposal root, so
+/// one that cannot be read must not stop the other statuses being created.
+fn proposal_progress_name(proposal: &Event) -> String {
+    event_to_cover_letter(proposal)
+        .and_then(|cover_letter| cover_letter.get_branch_name_with_pr_prefix_and_shorthand_id())
+        .unwrap_or_else(|_| proposal.id.to_hex()[..8].to_string())
 }
 
 #[derive(PartialEq, Debug)]
@@ -3205,6 +3211,31 @@ mod tests {
                 assert_eq!(credited(&events)?, None);
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn unreadable_proposal_root_still_has_a_progress_name() -> Result<()> {
+        use nostr::prelude::{Keys, event::FinalizeEvent};
+
+        let keys = Keys::generate();
+        // No commit message can be read from this root patch.
+        let unreadable = EventBuilder::new(Kind::GitPatch, "not a patch")
+            .tags([Tag::hashtag("root")])
+            .finalize(&keys)?;
+        assert!(event_to_cover_letter(&unreadable).is_err());
+        assert_eq!(
+            proposal_progress_name(&unreadable),
+            unreadable.id.to_hex()[..8]
+        );
+
+        let readable = EventBuilder::new(KIND_PULL_REQUEST, "")
+            .tags([Tag::parse(["subject", "a readable title"])?])
+            .finalize(&keys)?;
+        assert_eq!(
+            proposal_progress_name(&readable),
+            event_to_cover_letter(&readable)?.get_branch_name_with_pr_prefix_and_shorthand_id()?
+        );
         Ok(())
     }
 
